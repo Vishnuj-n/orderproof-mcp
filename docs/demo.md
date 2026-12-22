@@ -6,7 +6,7 @@ Show a customer recovering from a blocked request and completing an order. Let a
 
 Cut voice, group orders, weather suggestions, preference memory, pushed tracking updates, maps, analytics dashboards, and extra personas. Keep the required order simulator and tracking tool.
 
-Budget up to six focused hours per day. Expect some shorter days. Freeze features on the evening of 26 December IST. Reserve 27 December for evaluation, deployment checks, documentation, and rehearsal. Submit before 11:59 PM IST.
+Freeze features on the evening of 26 December IST. Reserve 27 December for evaluation, deployment checks, documentation, and rehearsal. Submit before 11:59 PM IST.
 
 Keep the cart and order checks visible alongside chat. Put the technical trace behind an expander. Explain blocks with the rule that fired and the resulting cart state.
 
