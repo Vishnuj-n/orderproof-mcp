@@ -13,6 +13,12 @@ uv run --locked uvicorn twiggy_genie.app:app
 
 The local service needs no model API key or web login. Evaluation profiles and tokens are stored in memory for the life of the server process.
 
+## Configure the model client
+
+Copy `.env.example` to `.env` if you do not already have one. Set `GEMINI_API_KEY` in `.env` to use Gemini. Gemini is the default when `LLM_PROVIDER` is unset, and `GEMINI_MODEL` can override the SDK setup's default model. To switch to Azure OpenAI, set `LLM_PROVIDER=azure` and fill in `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_BASE_URL` ending in `/openai/v1/`, and `AZURE_OPENAI_DEPLOYMENT` with your deployment name.
+
+`twiggy_genie.llm.create_model_client()` returns the async OpenAI SDK client and its model or deployment name for Chat Completions. Environment variables override `.env`. The factory reads settings when called, and client construction makes no model request. The MVP menu service starts independently of the model client.
+
 ## Read a menu over MCP
 
 In a second terminal, issue an evaluation token.
