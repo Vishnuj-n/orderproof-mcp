@@ -60,7 +60,7 @@ Use the same bearer token on either interface to work with the same cart.
 
 Pass `dish_id` and an optional positive integer `quantity` when adding. The quantity defaults to one. For example, add `{"dish_id":"D0562"}`, then edit with `{"dish_id":"D0562","quantity":2}` to get a ₹200 subtotal before fees. Set `quantity` to zero to remove a dish. To replace a dish, include `replacement_dish_id` and the positive quantity to add of that replacement.
 
-Cart edits enforce catalog dietary restrictions, open status, and the default budget against the subtotal. Refused edits preserve the cart and its revision. A cart holds dishes from one restaurant. Review the existing items and remove them before adding from a different restaurant.
+Cart edits enforce catalog dietary restrictions, open status, and the default budget against the subtotal. A nonempty cart lists the completed checks in `passed_checks`. Refused edits preserve the cart and its revision. A cart holds dishes from one restaurant. Review the existing items and remove them before adding from a different restaurant.
 
 ## Verify
 

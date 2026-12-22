@@ -1,5 +1,5 @@
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -9,6 +9,18 @@ from twiggy_genie.evaluation import EvaluationCustomer, NonBlank
 
 AddQuantity = Annotated[int, Field(strict=True, gt=0)]
 EditQuantity = Annotated[int, Field(strict=True, ge=0)]
+type CartCheck = Literal["diet", "listed_allergens", "restaurant_open", "default_budget"]
+
+ALLERGEN_ALIASES = {
+    "eggs": "egg",
+    "peanuts": "peanut",
+    "tree_nuts": "tree_nut",
+}
+
+
+def canonical_allergen(tag: str) -> str:
+    normalized = tag.strip().casefold().replace("-", "_").replace(" ", "_")
+    return ALLERGEN_ALIASES.get(normalized, normalized)
 
 
 class CartAddition(BaseModel):
@@ -42,6 +54,7 @@ class Cart(BaseModel):
     items: tuple[CartItem, ...] = ()
     subtotal: int = 0
     revision: int = 0
+    passed_checks: tuple[CartCheck, ...] = ()
 
 
 class CartError(Exception):
@@ -128,8 +141,10 @@ class Commerce:
             or (diet == "eggetarian" and dish.veg_type == "nonveg")
         ):
             raise CartError("diet_conflict", "Choose a dish allowed by your diet.")
-        allergens = {allergen.casefold() for allergen in customer.profile.allergens}
-        conflicts = sorted(allergens.intersection(tag.strip().casefold() for tag in dish.allergens))
+        allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
+        conflicts = sorted(
+            allergens.intersection(canonical_allergen(tag) for tag in dish.allergens)
+        )
         if conflicts:
             raise CartError(
                 "allergen_conflict",
@@ -156,6 +171,9 @@ class Commerce:
             items=tuple(items.values()),
             subtotal=subtotal,
             revision=current.revision + 1,
+            passed_checks=("diet", "listed_allergens", "restaurant_open", "default_budget")
+            if items
+            else (),
         )
         self._carts[customer.id] = cart
         return cart

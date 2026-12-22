@@ -10,9 +10,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AnyHttpUrl, Field
+from pydantic import AnyHttpUrl, BaseModel, Field
 from starlette.routing import Route
 
 from twiggy_genie.catalog import Menu, RestaurantId, load_menus
@@ -34,6 +34,13 @@ from twiggy_genie.evaluation import (
 )
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
+
+
+def reject_unknown_cart_arguments(ctx: Context, request_model: type[BaseModel]) -> None:
+    # The MCP SDK ignores unknown tool arguments before calling the handler.
+    arguments = (ctx.request_context.params or {}).get("arguments") or {}
+    if set(arguments).difference(request_model.model_fields):
+        raise ToolError("invalid_arguments: Use only arguments listed in the cart tool schema.")
 
 
 class EvaluationTokenVerifier:
@@ -80,8 +87,9 @@ def create_app() -> FastAPI:
         return commerce.view_cart(mcp_customer())
 
     @mcp.tool()
-    def add_to_cart(dish_id: NonBlank, quantity: AddQuantity = 1) -> Cart:
+    def add_to_cart(ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1) -> Cart:
         """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
+        reject_unknown_cart_arguments(ctx, CartAddition)
         try:
             return commerce.add_to_cart(
                 mcp_customer(), CartAddition(dish_id=dish_id, quantity=quantity)
@@ -91,9 +99,13 @@ def create_app() -> FastAPI:
 
     @mcp.tool()
     def update_cart(
-        dish_id: NonBlank, quantity: EditQuantity, replacement_dish_id: NonBlank | None = None
+        ctx: Context,
+        dish_id: NonBlank,
+        quantity: EditQuantity,
+        replacement_dish_id: NonBlank | None = None,
     ) -> Cart:
         """Set a line's quantity, remove it at zero, or replace it with another dish."""
+        reject_unknown_cart_arguments(ctx, CartEdit)
         edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
         try:
             return commerce.update_cart(mcp_customer(), edit)

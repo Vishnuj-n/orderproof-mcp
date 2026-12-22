@@ -76,9 +76,12 @@ def test_mcp_requires_a_valid_bearer(base_url: str, authorization: str | None) -
     assert response.headers["WWW-Authenticate"].startswith("Bearer")
 
 
-def test_commerce_rejects_dietary_conflicts_without_changing_cart(base_url: str) -> None:
+@pytest.mark.parametrize("allergen", ["peanut", " Peanuts "])
+def test_commerce_rejects_dietary_conflicts_without_changing_cart(
+    base_url: str, allergen: str
+) -> None:
     with httpx.Client(base_url=base_url) as http:
-        http.headers["Authorization"] = f"Bearer {issue_token(http)}"
+        http.headers["Authorization"] = f"Bearer {issue_token(http, allergens=[allergen])}"
         empty_cart = http.get("/api/cart").raise_for_status().json()
 
         for dish_id, code in (("D0558", "allergen_conflict"), ("D0556", "diet_conflict")):
@@ -106,6 +109,7 @@ def test_mcp_edits_only_the_callers_cart_and_shares_it_with_commerce(base_url: s
                 "items": [],
                 "subtotal": 0,
                 "revision": 0,
+                "passed_checks": [],
             }
             for dish_id, code in (("D0558", "allergen_conflict"), ("D0556", "diet_conflict")):
                 blocked = await owner.call_tool("add_to_cart", {"dish_id": dish_id})
@@ -125,6 +129,12 @@ def test_mcp_edits_only_the_callers_cart_and_shares_it_with_commerce(base_url: s
             assert cart["subtotal"] == 200
             assert cart["items"][0]["quantity"] == 2
             assert cart["revision"] == 2
+            assert set(cart["passed_checks"]) == {
+                "diet",
+                "listed_allergens",
+                "restaurant_open",
+                "default_budget",
+            }
             assert http.get("/api/cart", headers=owner_headers).raise_for_status().json() == cart
 
             foreign = await other.call_tool("view_cart")
@@ -223,6 +233,31 @@ def test_cart_requires_bearer_and_refuses_closed_restaurants(base_url: str) -> N
         assert response.status_code == 422
         assert response.json()["detail"]["code"] == "restaurant_closed"
         assert http.get("/api/cart").raise_for_status().json()["revision"] == 0
+
+
+def test_cart_rejects_unknown_write_arguments_on_both_interfaces(base_url: str) -> None:
+    async def try_malformed_edits() -> None:
+        async with mcp_client(base_url, token) as client:
+            for tool, method, arguments in (
+                ("add_to_cart", "POST", {"dish_id": "D0562", "quanity": 2}),
+                (
+                    "update_cart",
+                    "PATCH",
+                    {"dish_id": "D0562", "quantity": 0, "replacement_dsh_id": "D0559"},
+                ),
+            ):
+                response = http.request(method, "/api/cart/items", json=arguments)
+                assert response.status_code == 422
+                result = await client.call_tool(tool, arguments)
+                assert result.is_error
+                assert "invalid_arguments" in result.model_dump_json()
+                assert http.get("/api/cart").raise_for_status().json() == cart
+
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+        http.headers["Authorization"] = f"Bearer {token}"
+        cart = http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status().json()
+        asyncio.run(try_malformed_edits())
 
 
 def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
