@@ -1,0 +1,39 @@
+# Personal agent and editor configuration
+.agents/
+.codex/
+.claude/
+.cursor/
+.vscode/
+.idea/
+skills-lock.json
+
+# Credentials and local state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.sqlite*
+*.log
+.azure/
+.aws/
+
+# Python
+.venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.egg-info/
+
+# Frontend
+node_modules/
+dist/
+.npm-cache/
+
+# Organizer materials are local inputs. See README for setup.
+/data/
+/DETAILS.md
