@@ -1,15 +1,26 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 from threading import Lock
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from twiggy_genie.catalog import Dish, Menu, RestaurantId
+from twiggy_genie.catalog import Dish, Menu, Restaurant, RestaurantId
 from twiggy_genie.evaluation import EvaluationCustomer, NonBlank
 
 AddQuantity = Annotated[int, Field(strict=True, gt=0)]
 EditQuantity = Annotated[int, Field(strict=True, ge=0)]
+OrderLimit = Annotated[int, Field(strict=True, ge=0)]
 type CartCheck = Literal["diet", "listed_allergens", "restaurant_open", "default_budget"]
+
+CONFIRMATION_LIFETIME = timedelta(minutes=5)
+HIGH_VALUE_THRESHOLD = 2000
+BUDGET_EXCEEDED_MESSAGE = (
+    "Reduce the quantity or choose a cheaper dish to stay within your default budget."
+)
 
 ALLERGEN_ALIASES = {
     "eggs": "egg",
@@ -57,6 +68,89 @@ class Cart(BaseModel):
     passed_checks: tuple[CartCheck, ...] = ()
 
 
+class CheckoutSettingsEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    destination: NonBlank | None = None
+    order_limit: OrderLimit | None = None
+
+    @field_validator("destination")
+    @classmethod
+    def require_destination(cls, destination: str | None) -> str:
+        if destination is None:
+            raise ValueError("Supply a delivery destination or omit this field.")
+        return destination
+
+
+class CheckoutSettings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    destination: str
+    order_limit: int | None = None
+
+
+@dataclass(frozen=True)
+class CheckoutState:
+    settings: CheckoutSettings
+    revision: int = 0
+
+
+class OrderSummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    restaurant_id: RestaurantId
+    cart_revision: int
+    items: tuple[CartItem, ...]
+    total: int
+    destination: str
+    order_limit: int | None
+
+
+class CheckoutChallenge(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    confirmation_id: str
+    expires_at: datetime
+    summary: OrderSummary
+
+
+class OrderPreview(CheckoutChallenge):
+    requires_additional_approval: bool
+
+
+class PlaceOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_id: NonBlank
+
+
+class AdditionalApprovalRequired(CheckoutChallenge):
+    kind: Literal["additional_approval_required"] = "additional_approval_required"
+
+
+class PlacedOrder(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["placed"] = "placed"
+    status: Literal["PLACED"] = "PLACED"
+    order_id: UUID
+    placed_at: datetime
+    summary: OrderSummary
+
+
+class Placement(BaseModel):
+    result: PlacedOrder | AdditionalApprovalRequired = Field(discriminator="kind")
+
+
+@dataclass
+class Confirmation:
+    owner_id: UUID
+    challenge: CheckoutChallenge
+    settings_revision: int
+    additional: bool
+    state: Literal["pending", "used", "stale"] = "pending"
+
+
 class CartError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -64,11 +158,18 @@ class CartError(Exception):
 
 
 class Commerce:
-    def __init__(self, menus: dict[str, Menu]) -> None:
+    def __init__(
+        self, menus: dict[str, Menu], *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    ) -> None:
+        self._menus = menus
         self._dishes = {
             dish.id: (dish, menu.restaurant) for menu in menus.values() for dish in menu.dishes
         }
+        self._clock = clock
         self._carts: dict[UUID, Cart] = {}
+        self._checkout: dict[UUID, CheckoutState] = {}
+        self._confirmations: dict[str, Confirmation] = {}
+        self._orders: dict[UUID, list[PlacedOrder]] = {}
         self._lock = Lock()
 
     def view_cart(self, customer: EvaluationCustomer) -> Cart:
@@ -107,8 +208,126 @@ class Commerce:
                 items[dish_id] = item
             return self._save(customer, cart, items, restaurant_id)
 
+    def update_checkout_settings(
+        self, customer: EvaluationCustomer, edit: CheckoutSettingsEdit
+    ) -> CheckoutSettings:
+        with self._lock:
+            current = self._current_checkout(customer)
+            settings = current.settings.model_copy(update=edit.model_dump(exclude_unset=True))
+            if settings != current.settings:
+                self._checkout[customer.id] = CheckoutState(settings, current.revision + 1)
+            return settings
+
+    def preview_order(self, customer: EvaluationCustomer) -> OrderPreview:
+        with self._lock:
+            checkout = self._current_checkout(customer)
+            summary = self._order_summary(customer, self._current_cart(customer), checkout.settings)
+            self._check_checkout_budget(customer, summary)
+            preview = OrderPreview(
+                confirmation_id=token_urlsafe(32),
+                expires_at=self._clock() + CONFIRMATION_LIFETIME,
+                summary=summary,
+                requires_additional_approval=summary.total > HIGH_VALUE_THRESHOLD,
+            )
+            self._confirmations[preview.confirmation_id] = Confirmation(
+                customer.id, preview, checkout.revision, additional=False
+            )
+            return preview
+
+    def place_order(self, customer: EvaluationCustomer, confirmation_id: str) -> Placement:
+        with self._lock:
+            confirmation = self._confirmations.get(confirmation_id)
+            if confirmation is None or confirmation.owner_id != customer.id:
+                raise CartError("invalid_confirmation", "Request an order preview first.")
+            if confirmation.state == "used":
+                raise CartError("confirmation_used", "This approval has already been used.")
+            now = self._clock()
+            if now >= confirmation.challenge.expires_at:
+                raise CartError("confirmation_expired", "Review a fresh order preview.")
+
+            stale = CartError(
+                "stale_preview", "The proposed order changed. Review a fresh preview."
+            )
+            cart = self._current_cart(customer)
+            checkout = self._current_checkout(customer)
+            approved = confirmation.challenge.summary
+            if (
+                confirmation.state == "stale"
+                or cart.revision != approved.cart_revision
+                or checkout.revision != confirmation.settings_revision
+            ):
+                confirmation.state = "stale"
+                raise stale
+            try:
+                summary = self._order_summary(customer, cart, checkout.settings)
+            except CartError as error:
+                confirmation.state = "stale"
+                raise stale from error
+            if summary != approved:
+                confirmation.state = "stale"
+                raise stale
+            self._check_checkout_budget(customer, summary)
+
+            if summary.total > HIGH_VALUE_THRESHOLD and not confirmation.additional:
+                challenge = AdditionalApprovalRequired(
+                    confirmation_id=token_urlsafe(32),
+                    expires_at=now + CONFIRMATION_LIFETIME,
+                    summary=approved,
+                )
+                self._confirmations[challenge.confirmation_id] = Confirmation(
+                    customer.id, challenge, checkout.revision, additional=True
+                )
+                confirmation.state = "used"
+                return Placement(result=challenge)
+
+            order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
+            self._orders.setdefault(customer.id, []).append(order)
+            self._carts[customer.id] = Cart(revision=cart.revision + 1)
+            confirmation.state = "used"
+            return Placement(result=order)
+
+    def list_orders(self, customer: EvaluationCustomer) -> list[PlacedOrder]:
+        with self._lock:
+            return self._orders.get(customer.id, []).copy()
+
     def _current_cart(self, customer: EvaluationCustomer) -> Cart:
         return self._carts.get(customer.id) or Cart()
+
+    def _current_checkout(self, customer: EvaluationCustomer) -> CheckoutState:
+        return self._checkout.get(customer.id) or CheckoutState(
+            CheckoutSettings(destination=customer.address)
+        )
+
+    def _order_summary(
+        self, customer: EvaluationCustomer, cart: Cart, settings: CheckoutSettings
+    ) -> OrderSummary:
+        if cart.restaurant_id is None or not cart.items:
+            raise CartError("empty_cart", "Add a dish before requesting an order preview.")
+        menu = self._menus.get(cart.restaurant_id)
+        if menu is None or menu.restaurant.id != cart.restaurant_id:
+            raise CartError("restaurant_unavailable", "Choose another restaurant.")
+        dishes = {dish.id: dish for dish in menu.dishes}
+        items: list[CartItem] = []
+        for item in cart.items:
+            dish = dishes.get(item.dish_id)
+            if dish is None or dish.restaurant_id != menu.restaurant.id:
+                raise CartError("unknown_dish", "Choose a dish ID from the restaurant's menu.")
+            items.append(self._checked_item(customer, menu.restaurant, dish, item.quantity))
+        return OrderSummary(
+            restaurant_id=cart.restaurant_id,
+            cart_revision=cart.revision,
+            items=tuple(items),
+            total=sum(item.unit_price * item.quantity for item in items),
+            destination=settings.destination,
+            order_limit=settings.order_limit,
+        )
+
+    @staticmethod
+    def _check_checkout_budget(customer: EvaluationCustomer, summary: OrderSummary) -> None:
+        if summary.order_limit is not None and summary.total > summary.order_limit:
+            raise CartError("order_limit_exceeded", "Reduce the total or change your order limit.")
+        if summary.total > customer.profile.budget:
+            raise CartError("budget_exceeded", BUDGET_EXCEEDED_MESSAGE)
 
     def _eligible_item(
         self, customer: EvaluationCustomer, cart: Cart, dish_id: str, quantity: int
@@ -122,15 +341,17 @@ class Commerce:
                 "restaurant_switch_required",
                 "Review and remove the existing cart items before switching restaurants.",
             )
+        return self._checked_item(customer, restaurant, dish, quantity), restaurant.id
+
+    def _checked_item(
+        self, customer: EvaluationCustomer, restaurant: Restaurant, dish: Dish, quantity: int
+    ) -> CartItem:
         if restaurant.city != customer.profile.city:
             raise CartError("wrong_city", "Choose a restaurant in your city.")
         if not restaurant.is_open:
             raise CartError("restaurant_closed", "Choose a dish from an open restaurant.")
         self._check_diet(customer, dish)
-        return (
-            CartItem(dish_id=dish.id, name=dish.name, unit_price=dish.price, quantity=quantity),
-            restaurant.id,
-        )
+        return CartItem(dish_id=dish.id, name=dish.name, unit_price=dish.price, quantity=quantity)
 
     @staticmethod
     def _check_diet(customer: EvaluationCustomer, dish: Dish) -> None:
@@ -160,10 +381,7 @@ class Commerce:
     ) -> Cart:
         subtotal = sum(item.unit_price * item.quantity for item in items.values())
         if subtotal > customer.profile.budget:
-            raise CartError(
-                "budget_exceeded",
-                "Reduce the quantity or choose a cheaper dish to stay within your default budget.",
-            )
+            raise CartError("budget_exceeded", BUDGET_EXCEEDED_MESSAGE)
         if tuple(items.values()) == current.items:
             return current
         cart = Cart(

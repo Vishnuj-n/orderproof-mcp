@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from os import environ
 from pathlib import Path
@@ -12,7 +12,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 from starlette.routing import Route
 
 from twiggy_genie.catalog import Menu, RestaurantId, load_menus
@@ -22,8 +22,14 @@ from twiggy_genie.commerce import (
     CartAddition,
     CartEdit,
     CartError,
+    CheckoutSettings,
+    CheckoutSettingsEdit,
     Commerce,
     EditQuantity,
+    OrderPreview,
+    PlacedOrder,
+    Placement,
+    PlaceOrderRequest,
 )
 from twiggy_genie.evaluation import (
     EvaluationCustomer,
@@ -36,11 +42,15 @@ from twiggy_genie.evaluation import (
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
 
 
-def reject_unknown_cart_arguments(ctx: Context, request_model: type[BaseModel]) -> None:
+class PreviewOrderRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+def reject_unknown_arguments(ctx: Context, allowed: Collection[str] = ()) -> None:
     # The MCP SDK ignores unknown tool arguments before calling the handler.
     arguments = (ctx.request_context.params or {}).get("arguments") or {}
-    if set(arguments).difference(request_model.model_fields):
-        raise ToolError("invalid_arguments: Use only arguments listed in the cart tool schema.")
+    if set(arguments).difference(allowed):
+        raise ToolError("invalid_arguments: Use only arguments listed in the tool schema.")
 
 
 class EvaluationTokenVerifier:
@@ -89,7 +99,7 @@ def create_app() -> FastAPI:
     @mcp.tool()
     def add_to_cart(ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1) -> Cart:
         """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
-        reject_unknown_cart_arguments(ctx, CartAddition)
+        reject_unknown_arguments(ctx, CartAddition.model_fields)
         try:
             return commerce.add_to_cart(
                 mcp_customer(), CartAddition(dish_id=dish_id, quantity=quantity)
@@ -105,10 +115,28 @@ def create_app() -> FastAPI:
         replacement_dish_id: NonBlank | None = None,
     ) -> Cart:
         """Set a line's quantity, remove it at zero, or replace it with another dish."""
-        reject_unknown_cart_arguments(ctx, CartEdit)
+        reject_unknown_arguments(ctx, CartEdit.model_fields)
         edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
         try:
             return commerce.update_cart(mcp_customer(), edit)
+        except CartError as error:
+            raise ToolError(f"{error.code}: {error}") from error
+
+    @mcp.tool()
+    def preview_order(ctx: Context) -> OrderPreview:
+        """Review your cart total and delivery destination before asking for approval."""
+        reject_unknown_arguments(ctx)
+        try:
+            return commerce.preview_order(mcp_customer())
+        except CartError as error:
+            raise ToolError(f"{error.code}: {error}") from error
+
+    @mcp.tool()
+    def place_order(ctx: Context, confirmation_id: NonBlank) -> Placement:
+        """Use the reviewed confirmation ID only after the customer explicitly approves it."""
+        reject_unknown_arguments(ctx, PlaceOrderRequest.model_fields)
+        try:
+            return commerce.place_order(mcp_customer(), confirmation_id)
         except CartError as error:
             raise ToolError(f"{error.code}: {error}") from error
 
@@ -160,6 +188,32 @@ def create_app() -> FastAPI:
         edit: CartEdit, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
     ) -> Cart:
         return commerce.update_cart(customer, edit)
+
+    @app.patch("/api/checkout/settings")
+    def edit_checkout_settings(
+        edit: CheckoutSettingsEdit,
+        customer: Annotated[EvaluationCustomer, Depends(http_customer)],
+    ) -> CheckoutSettings:
+        return commerce.update_checkout_settings(customer, edit)
+
+    @app.post("/api/orders/preview")
+    def read_order_preview(
+        customer: Annotated[EvaluationCustomer, Depends(http_customer)],
+        body: PreviewOrderRequest | None = None,
+    ) -> OrderPreview:
+        return commerce.preview_order(customer)
+
+    @app.post("/api/orders")
+    def submit_order(
+        approval: PlaceOrderRequest, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+    ) -> Placement:
+        return commerce.place_order(customer, approval.confirmation_id)
+
+    @app.get("/api/orders")
+    def read_orders(
+        customer: Annotated[EvaluationCustomer, Depends(http_customer)],
+    ) -> list[PlacedOrder]:
+        return commerce.list_orders(customer)
 
     @app.post("/api/eval/token")
     async def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:

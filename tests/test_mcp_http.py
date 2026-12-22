@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 import httpx
@@ -62,6 +63,181 @@ async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
 def test_eval_issues_fresh_credentials_for_identical_profiles(base_url: str) -> None:
     with httpx.Client(base_url=base_url) as client:
         assert issue_token(client) != issue_token(client)
+
+
+def test_checkout_creates_only_the_order_that_was_previewed(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        http.headers["Authorization"] = f"Bearer {issue_token(http)}"
+        http.post("/api/cart/items", json={"dish_id": "D0562", "quantity": 2}).raise_for_status()
+        preview = http.post("/api/orders/preview").raise_for_status().json()
+        assert preview["summary"]["total"] == 200
+        assert preview["summary"]["destination"] == "Shaniwar Wada, Pune"
+        assert preview["summary"]["items"][0]["quantity"] == 2
+        assert http.get("/api/orders").raise_for_status().json() == []
+
+        approval = {"confirmation_id": preview["confirmation_id"]}
+        order = http.post("/api/orders", json=approval).raise_for_status().json()["result"]
+        assert order["status"] == "PLACED"
+        assert order["summary"] == preview["summary"]
+        assert http.get("/api/cart").raise_for_status().json()["items"] == []
+
+        retry = http.post("/api/orders", json=approval)
+        assert retry.status_code == 422
+        assert retry.json()["detail"]["code"] == "confirmation_used"
+        assert http.get("/api/orders").raise_for_status().json() == [order]
+
+
+def test_checkout_rejects_missing_foreign_and_stale_approvals_across_clients(base_url: str) -> None:
+    async def try_checkout() -> None:
+        async with mcp_client(base_url, owner_token) as client:
+            first = await client.call_tool("preview_order")
+            assert not first.is_error
+            assert first.structured_content is not None
+            approval = {"confirmation_id": first.structured_content["confirmation_id"]}
+
+            assert http.post("/api/orders", json={}).status_code == 422
+            assert (await client.call_tool("place_order")).is_error
+            foreign = http.post("/api/orders", headers=other, json=approval)
+            assert foreign.status_code == 422
+            assert foreign.json()["detail"]["code"] == "invalid_confirmation"
+            assert http.get("/api/orders", headers=other).raise_for_status().json() == []
+
+            cart = http.patch("/api/cart/items", json={"dish_id": "D0562", "quantity": 2})
+            revised = cart.raise_for_status().json()
+            stale = await client.call_tool("place_order", approval)
+            assert stale.is_error
+            assert "stale_preview" in stale.model_dump_json()
+            assert http.get("/api/orders").raise_for_status().json() == []
+            assert http.get("/api/cart").raise_for_status().json() == revised
+
+            fresh = http.post("/api/orders/preview").raise_for_status().json()
+            placed = await client.call_tool(
+                "place_order", {"confirmation_id": fresh["confirmation_id"]}
+            )
+            assert not placed.is_error
+            assert placed.structured_content is not None
+            order = placed.structured_content["result"]
+            assert order["summary"] == fresh["summary"]
+            assert http.get("/api/orders").raise_for_status().json() == [order]
+            assert http.get("/api/orders", headers=other).raise_for_status().json() == []
+
+    with httpx.Client(base_url=base_url) as http:
+        owner_token = issue_token(http)
+        other = {"Authorization": f"Bearer {issue_token(http)}"}
+        http.headers["Authorization"] = f"Bearer {owner_token}"
+        http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status()
+        asyncio.run(try_checkout())
+
+
+def test_checkout_requires_a_new_preview_when_destination_changes(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        http.headers["Authorization"] = f"Bearer {issue_token(http)}"
+        cart = http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status().json()
+        preview = http.post("/api/orders/preview").raise_for_status().json()
+        address = "New delivery address, Pune"
+        http.patch("/api/checkout/settings", json={"destination": address}).raise_for_status()
+
+        stale = http.post("/api/orders", json={"confirmation_id": preview["confirmation_id"]})
+        assert stale.status_code == 422
+        assert stale.json()["detail"]["code"] == "stale_preview"
+        assert http.get("/api/orders").raise_for_status().json() == []
+        assert http.get("/api/cart").raise_for_status().json() == cart
+
+        current = http.post("/api/orders/preview").raise_for_status().json()
+        assert current["summary"]["destination"] == address
+        assert current["summary"]["total"] == 100
+        original = preview["summary"]["destination"]
+        http.patch("/api/checkout/settings", json={"destination": original}).raise_for_status()
+        stale = http.post("/api/orders", json={"confirmation_id": preview["confirmation_id"]})
+        assert stale.status_code == 422
+        assert stale.json()["detail"]["code"] == "stale_preview"
+        assert http.get("/api/orders").raise_for_status().json() == []
+
+
+@pytest.mark.parametrize("distinct_previews", [False, True])
+def test_concurrent_checkout_creates_one_order(base_url: str, distinct_previews: bool) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        headers = {"Authorization": f"Bearer {issue_token(http)}"}
+        http.headers.update(headers)
+        http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status()
+        first = http.post("/api/orders/preview").raise_for_status().json()["confirmation_id"]
+        second = (
+            http.post("/api/orders/preview").raise_for_status().json()["confirmation_id"]
+            if distinct_previews
+            else first
+        )
+        starting_line = threading.Barrier(2, timeout=5)
+
+        def place(confirmation_id: str) -> httpx.Response:
+            starting_line.wait()
+            return httpx.post(
+                f"{base_url}/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(place, [first, second]))
+        assert sorted(response.status_code for response in responses) == [200, 422]
+        orders = http.get("/api/orders").raise_for_status().json()
+        winner = next(response for response in responses if response.is_success)
+        assert orders == [winner.json()["result"]]
+
+
+@pytest.mark.parametrize("quantity", [20, 21])
+def test_checkout_high_value_boundary_and_explicit_limit(base_url: str, quantity: int) -> None:
+    async def approve_over_mcp(confirmation_id: str) -> dict[str, object]:
+        async with mcp_client(base_url, token) as client:
+            response = await client.call_tool("place_order", {"confirmation_id": confirmation_id})
+            assert not response.is_error
+            assert response.structured_content is not None
+            result = response.structured_content["result"]
+            assert isinstance(result, dict)
+            return result
+
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http, budget=3000)
+        http.headers["Authorization"] = f"Bearer {token}"
+        http.post(
+            "/api/cart/items", json={"dish_id": "D0562", "quantity": quantity}
+        ).raise_for_status()
+        total = 2000 if quantity == 20 else 2100
+        preview = http.post("/api/orders/preview").raise_for_status().json()
+        assert preview["summary"]["total"] == total
+        assert preview["requires_additional_approval"] is (quantity == 21)
+        first = {"confirmation_id": preview["confirmation_id"]}
+        if quantity == 20:
+            outcome = http.post("/api/orders", json=first).raise_for_status().json()["result"]
+            assert outcome["status"] == "PLACED"
+            assert http.get("/api/orders").raise_for_status().json() == [outcome]
+            return
+
+        outcome = asyncio.run(approve_over_mcp(preview["confirmation_id"]))
+        assert outcome["kind"] == "additional_approval_required"
+        assert outcome["summary"] == preview["summary"]
+        assert outcome["confirmation_id"] != first["confirmation_id"]
+        assert http.get("/api/orders").raise_for_status().json() == []
+        assert http.post("/api/orders", json=first).json()["detail"]["code"] == "confirmation_used"
+        http.patch("/api/checkout/settings", json={"order_limit": 2000}).raise_for_status()
+        outdated = http.post("/api/orders", json={"confirmation_id": outcome["confirmation_id"]})
+        assert outdated.status_code == 422
+        assert outdated.json()["detail"]["code"] == "stale_preview"
+        blocked = http.post("/api/orders/preview")
+        assert blocked.status_code == 422
+        assert blocked.json()["detail"]["code"] == "order_limit_exceeded"
+        assert http.get("/api/orders").raise_for_status().json() == []
+
+        http.patch("/api/checkout/settings", json={"order_limit": 2100}).raise_for_status()
+        fresh = http.post("/api/orders/preview").raise_for_status().json()
+        challenge = (
+            http.post("/api/orders", json={"confirmation_id": fresh["confirmation_id"]})
+            .raise_for_status()
+            .json()["result"]
+        )
+        second = {"confirmation_id": challenge["confirmation_id"]}
+        placed = http.post("/api/orders", json=second).raise_for_status().json()["result"]
+        assert placed["status"] == "PLACED"
+        assert placed["summary"] == fresh["summary"]
+        assert http.post("/api/orders", json=second).json()["detail"]["code"] == "confirmation_used"
+        assert http.get("/api/orders").raise_for_status().json() == [placed]
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer unknown-token", "Basic dGVzdA=="])

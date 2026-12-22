@@ -11,7 +11,7 @@ uv sync --locked
 uv run --locked uvicorn twiggy_genie.app:app
 ```
 
-The local service needs no model API key or web login. Evaluation profiles, tokens, and carts are stored in memory for the life of the server process.
+The local service needs no model API key or web login. Evaluation profiles, tokens, carts, and orders are stored in memory for the life of the server process.
 
 ## Configure the model client
 
@@ -62,10 +62,26 @@ Pass `dish_id` and an optional positive integer `quantity` when adding. The quan
 
 Cart edits enforce catalog dietary restrictions, open status, and the default budget against the subtotal. A nonempty cart lists the completed checks in `passed_checks`. Refused edits preserve the cart and its revision. A cart holds dishes from one restaurant. Review the existing items and remove them before adding from a different restaurant.
 
+## Preview and place an order
+
+Use the same evaluation bearer for the cart, preview, and placement.
+
+| Action | MCP tool | Commerce API |
+| --- | --- | --- |
+| Preview the current cart | `preview_order` | `POST /api/orders/preview` with no body |
+| Place the reviewed order | `place_order` | `POST /api/orders` |
+| List your placed orders | | `GET /api/orders` |
+
+Review the items, quantities, destination, and total in the preview's `summary`. Checkout currently charges zero delivery fees in the simulation, so the total is the sum of the dish prices. Submit only `confirmation_id` to place the reviewed order. If you edit the cart or change the destination, request a fresh preview. Each confirmation includes its expiry and can be used once.
+
+An order above ₹2,000 returns `result.kind` set to `additional_approval_required`. Review the summary again and submit the new confirmation ID after the second approval. A successful placement returns `result.kind` set to `placed` and clears the cart. Direct clients can verify that the approval sequence was followed. The service cannot verify who gave the approval.
+
+Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limit` in whole rupees. Send `{"order_limit":null}` to clear the explicit cap. The default budget still applies.
+
 ## Verify
 
 ```powershell
 uv run --locked python -m pytest
 ```
 
-The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They verify fresh credentials, the Pune menu, cart isolation, dietary and budget checks, and cart edits shared with the Commerce API.
+The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They cover credentials, the Pune menu, cart isolation, dietary and budget checks, shared cart edits, and checkout confirmations.
