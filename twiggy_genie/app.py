@@ -4,7 +4,10 @@ from os import environ
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
@@ -13,7 +16,22 @@ from pydantic import AnyHttpUrl, Field
 from starlette.routing import Route
 
 from twiggy_genie.catalog import Menu, RestaurantId, load_menus
-from twiggy_genie.evaluation import EvaluationCustomers, EvaluationProfile, EvaluationToken
+from twiggy_genie.commerce import (
+    AddQuantity,
+    Cart,
+    CartAddition,
+    CartEdit,
+    CartError,
+    Commerce,
+    EditQuantity,
+)
+from twiggy_genie.evaluation import (
+    EvaluationCustomer,
+    EvaluationCustomers,
+    EvaluationProfile,
+    EvaluationToken,
+    NonBlank,
+)
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
 
@@ -34,6 +52,7 @@ class EvaluationTokenVerifier:
 def create_app() -> FastAPI:
     customers = EvaluationCustomers()
     menus: dict[str, Menu]
+    commerce: Commerce
     mcp: MCPServer[None] = MCPServer(
         "Twiggy Genie",
         token_verifier=EvaluationTokenVerifier(customers),
@@ -48,17 +67,87 @@ def create_app() -> FastAPI:
             raise ToolError(f"Unknown restaurant ID: {restaurant_id}")
         return menu
 
+    def mcp_customer() -> EvaluationCustomer:
+        access_token = get_access_token()
+        customer = customers.authenticate(access_token.token) if access_token else None
+        if customer is None:
+            raise ToolError("unauthorized: Supply a valid evaluation bearer token.")
+        return customer
+
+    @mcp.tool()
+    def view_cart() -> Cart:
+        """Read your cart, including its subtotal in rupees before fees and its revision."""
+        return commerce.view_cart(mcp_customer())
+
+    @mcp.tool()
+    def add_to_cart(dish_id: NonBlank, quantity: AddQuantity = 1) -> Cart:
+        """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
+        try:
+            return commerce.add_to_cart(
+                mcp_customer(), CartAddition(dish_id=dish_id, quantity=quantity)
+            )
+        except CartError as error:
+            raise ToolError(f"{error.code}: {error}") from error
+
+    @mcp.tool()
+    def update_cart(
+        dish_id: NonBlank, quantity: EditQuantity, replacement_dish_id: NonBlank | None = None
+    ) -> Cart:
+        """Set a line's quantity, remove it at zero, or replace it with another dish."""
+        edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
+        try:
+            return commerce.update_cart(mcp_customer(), edit)
+        except CartError as error:
+            raise ToolError(f"{error.code}: {error}") from error
+
     mcp_app = mcp.streamable_http_app(json_response=True, stateless_http=True)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal menus
+        nonlocal menus, commerce
         menus = load_menus(Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR))))
+        commerce = Commerce(menus)
         async with mcp_app.router.lifespan_context(mcp_app):
             yield
 
     app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
     app.router.routes.append(Route("/mcp", endpoint=mcp_app))
+
+    bearer = HTTPBearer(auto_error=False)
+
+    def http_customer(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ) -> EvaluationCustomer:
+        customer = customers.authenticate(credentials.credentials) if credentials else None
+        if customer is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Supply a valid evaluation bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return customer
+
+    @app.exception_handler(CartError)
+    async def cart_error(_: Request, error: CartError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422, content={"detail": {"code": error.code, "message": str(error)}}
+        )
+
+    @app.get("/api/cart")
+    def read_cart(customer: Annotated[EvaluationCustomer, Depends(http_customer)]) -> Cart:
+        return commerce.view_cart(customer)
+
+    @app.post("/api/cart/items")
+    def add_item(
+        addition: CartAddition, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+    ) -> Cart:
+        return commerce.add_to_cart(customer, addition)
+
+    @app.patch("/api/cart/items")
+    def edit_item(
+        edit: CartEdit, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+    ) -> Cart:
+        return commerce.update_cart(customer, edit)
 
     @app.post("/api/eval/token")
     async def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:
