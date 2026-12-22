@@ -75,38 +75,39 @@ def test_checkout_creates_only_the_order_that_was_previewed(base_url: str) -> No
         assert preview["summary"]["items"][0]["quantity"] == 2
         assert http.get("/api/orders").raise_for_status().json() == []
 
-        approval = {"confirmation_id": preview["confirmation_id"]}
-        order = http.post("/api/orders", json=approval).raise_for_status().json()["result"]
+        placement_request = {"confirmation_id": preview["confirmation_id"]}
+        order = http.post("/api/orders", json=placement_request).raise_for_status().json()["result"]
         assert order["status"] == "PLACED"
         assert order["summary"] == preview["summary"]
         assert http.get("/api/cart").raise_for_status().json()["items"] == []
 
-        retry = http.post("/api/orders", json=approval)
+        retry = http.post("/api/orders", json=placement_request)
         assert retry.status_code == 422
         assert retry.json()["detail"]["code"] == "confirmation_used"
         assert http.get("/api/orders").raise_for_status().json() == [order]
 
 
-def test_checkout_rejects_missing_foreign_and_stale_approvals_across_clients(base_url: str) -> None:
+def test_checkout_rejects_missing_foreign_and_stale_confirmations(base_url: str) -> None:
     async def try_checkout() -> None:
         async with mcp_client(base_url, owner_token) as client:
             first = await client.call_tool("preview_order")
             assert not first.is_error
             assert first.structured_content is not None
-            approval = {"confirmation_id": first.structured_content["confirmation_id"]}
+            placement_request = {"confirmation_id": first.structured_content["confirmation_id"]}
 
             assert http.post("/api/orders", json={}).status_code == 422
             assert (await client.call_tool("place_order")).is_error
-            foreign = http.post("/api/orders", headers=other, json=approval)
+            foreign = http.post("/api/orders", headers=other, json=placement_request)
             assert foreign.status_code == 422
             assert foreign.json()["detail"]["code"] == "invalid_confirmation"
             assert http.get("/api/orders", headers=other).raise_for_status().json() == []
 
             cart = http.patch("/api/cart/items", json={"dish_id": "D0562", "quantity": 2})
             revised = cart.raise_for_status().json()
-            stale = await client.call_tool("place_order", approval)
+            stale = await client.call_tool("place_order", placement_request)
             assert stale.is_error
-            assert "stale_preview" in stale.model_dump_json()
+            assert stale.structured_content is not None
+            assert stale.structured_content["code"] == "stale_preview"
             assert http.get("/api/orders").raise_for_status().json() == []
             assert http.get("/api/cart").raise_for_status().json() == revised
 

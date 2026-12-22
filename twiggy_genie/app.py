@@ -12,6 +12,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 from starlette.routing import Route
 
@@ -44,6 +45,11 @@ DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_gen
 
 class PreviewOrderRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class CommerceRefusal(BaseModel):
+    code: str
+    message: str
 
 
 def reject_unknown_arguments(ctx: Context, allowed: Collection[str] = ()) -> None:
@@ -132,13 +138,24 @@ def create_app() -> FastAPI:
             raise ToolError(f"{error.code}: {error}") from error
 
     @mcp.tool()
-    def place_order(ctx: Context, confirmation_id: NonBlank) -> Placement:
+    def place_order(
+        ctx: Context, confirmation_id: NonBlank
+    ) -> Annotated[CallToolResult, Placement]:
         """Use the reviewed confirmation ID only after the customer explicitly approves it."""
         reject_unknown_arguments(ctx, PlaceOrderRequest.model_fields)
         try:
-            return commerce.place_order(mcp_customer(), confirmation_id)
+            placement = commerce.place_order(mcp_customer(), confirmation_id)
         except CartError as error:
-            raise ToolError(f"{error.code}: {error}") from error
+            refusal = CommerceRefusal(code=error.code, message=str(error))
+            return CallToolResult(
+                is_error=True,
+                content=[TextContent(type="text", text=f"{refusal.code}: {refusal.message}")],
+                structured_content=refusal.model_dump(),
+            )
+        return CallToolResult(
+            content=[TextContent(type="text", text=placement.model_dump_json())],
+            structured_content=placement.model_dump(mode="json"),
+        )
 
     mcp_app = mcp.streamable_http_app(json_response=True, stateless_http=True)
 
@@ -169,9 +186,8 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(CartError)
     async def cart_error(_: Request, error: CartError) -> JSONResponse:
-        return JSONResponse(
-            status_code=422, content={"detail": {"code": error.code, "message": str(error)}}
-        )
+        refusal = CommerceRefusal(code=error.code, message=str(error))
+        return JSONResponse(status_code=422, content={"detail": refusal.model_dump()})
 
     @app.get("/api/cart")
     def read_cart(customer: Annotated[EvaluationCustomer, Depends(http_customer)]) -> Cart:
@@ -205,9 +221,10 @@ def create_app() -> FastAPI:
 
     @app.post("/api/orders")
     def submit_order(
-        approval: PlaceOrderRequest, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+        placement_request: PlaceOrderRequest,
+        customer: Annotated[EvaluationCustomer, Depends(http_customer)],
     ) -> Placement:
-        return commerce.place_order(customer, approval.confirmation_id)
+        return commerce.place_order(customer, placement_request.confirmation_id)
 
     @app.get("/api/orders")
     def read_orders(

@@ -72,7 +72,7 @@ Use the same evaluation bearer for the cart, preview, and placement.
 | Place the reviewed order | `place_order` | `POST /api/orders` |
 | List your placed orders | | `GET /api/orders` |
 
-Review the items, quantities, destination, and total in the preview's `summary`. Checkout currently charges zero delivery fees in the simulation, so the total is the sum of the dish prices. Submit only `confirmation_id` to place the reviewed order. If you edit the cart or change the destination, request a fresh preview. Each confirmation includes its expiry and can be used once.
+Review the items, quantities, destination, and total in the preview's `summary`. The simulation uses zero delivery fees. Submit only `confirmation_id` to place the reviewed order. If you edit the cart or change the destination, request a fresh preview. Each confirmation expires after five minutes and can be used once. MCP placement refusals include a structured `code` and `message`.
 
 An order above ₹2,000 returns `result.kind` set to `additional_approval_required`. Review the summary again and submit the new confirmation ID after the second approval. A successful placement returns `result.kind` set to `placed` and clears the cart. Direct clients can verify that the approval sequence was followed. The service cannot verify who gave the approval.
 

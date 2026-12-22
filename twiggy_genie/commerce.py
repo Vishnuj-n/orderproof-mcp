@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
@@ -105,6 +105,10 @@ class OrderSummary(BaseModel):
     destination: str
     order_limit: int | None
 
+    @property
+    def is_high_value(self) -> bool:
+        return self.total > HIGH_VALUE_THRESHOLD
+
 
 class CheckoutChallenge(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -147,7 +151,7 @@ class Confirmation:
     owner_id: UUID
     challenge: CheckoutChallenge
     settings_revision: int
-    additional: bool
+    is_second_approval: bool
     state: Literal["pending", "used", "stale"] = "pending"
 
 
@@ -162,9 +166,6 @@ class Commerce:
         self, menus: dict[str, Menu], *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     ) -> None:
         self._menus = menus
-        self._dishes = {
-            dish.id: (dish, menu.restaurant) for menu in menus.values() for dish in menu.dishes
-        }
         self._clock = clock
         self._carts: dict[UUID, Cart] = {}
         self._checkout: dict[UUID, CheckoutState] = {}
@@ -227,10 +228,10 @@ class Commerce:
                 confirmation_id=token_urlsafe(32),
                 expires_at=self._clock() + CONFIRMATION_LIFETIME,
                 summary=summary,
-                requires_additional_approval=summary.total > HIGH_VALUE_THRESHOLD,
+                requires_additional_approval=summary.is_high_value,
             )
             self._confirmations[preview.confirmation_id] = Confirmation(
-                customer.id, preview, checkout.revision, additional=False
+                customer.id, preview, checkout.revision, is_second_approval=False
             )
             return preview
 
@@ -268,14 +269,14 @@ class Commerce:
                 raise stale
             self._check_checkout_budget(customer, summary)
 
-            if summary.total > HIGH_VALUE_THRESHOLD and not confirmation.additional:
+            if summary.is_high_value and not confirmation.is_second_approval:
                 challenge = AdditionalApprovalRequired(
                     confirmation_id=token_urlsafe(32),
                     expires_at=now + CONFIRMATION_LIFETIME,
                     summary=approved,
                 )
                 self._confirmations[challenge.confirmation_id] = Confirmation(
-                    customer.id, challenge, checkout.revision, additional=True
+                    customer.id, challenge, checkout.revision, is_second_approval=True
                 )
                 confirmation.state = "used"
                 return Placement(result=challenge)
@@ -306,13 +307,10 @@ class Commerce:
         menu = self._menus.get(cart.restaurant_id)
         if menu is None or menu.restaurant.id != cart.restaurant_id:
             raise CartError("restaurant_unavailable", "Choose another restaurant.")
-        dishes = {dish.id: dish for dish in menu.dishes}
         items: list[CartItem] = []
         for item in cart.items:
-            dish = dishes.get(item.dish_id)
-            if dish is None or dish.restaurant_id != menu.restaurant.id:
-                raise CartError("unknown_dish", "Choose a dish ID from the restaurant's menu.")
-            items.append(self._checked_item(customer, menu.restaurant, dish, item.quantity))
+            dish, restaurant = self._find_dish(item.dish_id, (menu,))
+            items.append(self._checked_item(customer, restaurant, dish, item.quantity))
         return OrderSummary(
             restaurant_id=cart.restaurant_id,
             cart_revision=cart.revision,
@@ -332,16 +330,21 @@ class Commerce:
     def _eligible_item(
         self, customer: EvaluationCustomer, cart: Cart, dish_id: str, quantity: int
     ) -> tuple[CartItem, RestaurantId]:
-        catalog_entry = self._dishes.get(dish_id)
-        if catalog_entry is None:
-            raise CartError("unknown_dish", "Choose a dish ID from the restaurant's menu.")
-        dish, restaurant = catalog_entry
+        dish, restaurant = self._find_dish(dish_id, self._menus.values())
         if cart.restaurant_id is not None and cart.restaurant_id != restaurant.id:
             raise CartError(
                 "restaurant_switch_required",
                 "Review and remove the existing cart items before switching restaurants.",
             )
         return self._checked_item(customer, restaurant, dish, quantity), restaurant.id
+
+    @staticmethod
+    def _find_dish(dish_id: str, menus: Iterable[Menu]) -> tuple[Dish, Restaurant]:
+        for menu in menus:
+            for dish in menu.dishes:
+                if dish.id == dish_id and dish.restaurant_id == menu.restaurant.id:
+                    return dish, menu.restaurant
+        raise CartError("unknown_dish", "Choose a dish ID from the restaurant's menu.")
 
     def _checked_item(
         self, customer: EvaluationCustomer, restaurant: Restaurant, dish: Dish, quantity: int

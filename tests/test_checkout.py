@@ -44,15 +44,15 @@ def test_expired_confirmation_cannot_create_an_order(
     now = datetime(2026, 12, 22, tzinfo=UTC)
     commerce = Commerce({menu.restaurant.id: menu}, clock=lambda: now)
     cart = commerce.add_to_cart(customer, CartAddition(dish_id="D0562", quantity=quantity))
-    confirmation = commerce.preview_order(customer)
+    preview = commerce.preview_order(customer)
     if quantity == 21:
-        challenge = commerce.place_order(customer, confirmation.confirmation_id).result
+        challenge = commerce.place_order(customer, preview.confirmation_id).result
         assert challenge.kind == "additional_approval_required"
         confirmation_id = challenge.confirmation_id
         now = challenge.expires_at
     else:
-        confirmation_id = confirmation.confirmation_id
-        now = confirmation.expires_at
+        confirmation_id = preview.confirmation_id
+        now = preview.expires_at
 
     with pytest.raises(CartError) as failure:
         commerce.place_order(customer, confirmation_id)
@@ -61,7 +61,7 @@ def test_expired_confirmation_cannot_create_an_order(
     assert commerce.view_cart(customer) == cart
 
 
-@pytest.mark.parametrize("catalog_change", ["price", "closed", "allergen"])
+@pytest.mark.parametrize("catalog_change", ["price", "closed", "allergen", "removed"])
 def test_placement_rechecks_catalog(
     menu: Menu, customer: EvaluationCustomer, catalog_change: str
 ) -> None:
@@ -74,8 +74,13 @@ def test_placement_rechecks_catalog(
         menu.dishes[0].price = 125
     elif catalog_change == "closed":
         menu.restaurant.is_open = False
-    else:
+    elif catalog_change == "allergen":
         menu.dishes[0].allergens.append("peanut")
+    else:
+        menu.dishes.clear()
+        with pytest.raises(CartError) as missing_dish:
+            commerce.add_to_cart(customer, CartAddition(dish_id="D0562"))
+        assert missing_dish.value.code == "unknown_dish"
 
     with pytest.raises(CartError) as failure:
         commerce.place_order(customer, preview.confirmation_id)
