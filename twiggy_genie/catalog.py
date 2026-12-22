@@ -1,12 +1,14 @@
 from collections import defaultdict
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, StringConstraints, TypeAdapter
+
+RestaurantId = Annotated[str, StringConstraints(pattern=r"^R[0-9]{3}$")]
 
 
 class Restaurant(BaseModel):
-    id: str
+    id: RestaurantId
     name: str
     city: str
     cuisine: str
@@ -16,7 +18,7 @@ class Restaurant(BaseModel):
 
 class Dish(BaseModel):
     id: str
-    restaurant_id: str
+    restaurant_id: RestaurantId
     name: str
     veg_type: Literal["veg", "egg", "nonveg"]
     jain_friendly: bool

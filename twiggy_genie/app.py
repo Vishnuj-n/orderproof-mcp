@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl, Field
 from starlette.routing import Route
 
-from twiggy_genie.catalog import Menu, load_menus
+from twiggy_genie.catalog import Menu, RestaurantId, load_menus
 from twiggy_genie.evaluation import EvaluationCustomers, EvaluationProfile, EvaluationToken
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
@@ -41,9 +41,7 @@ def create_app() -> FastAPI:
     )
 
     @mcp.tool()
-    def get_menu(
-        restaurant_id: Annotated[str, Field(pattern=r"^R[0-9]{3}$", description="Catalog ID")],
-    ) -> Menu:
+    def get_menu(restaurant_id: Annotated[RestaurantId, Field(description="Catalog ID")]) -> Menu:
         """Read a restaurant's menu with catalog prices and listed allergens."""
         menu = menus.get(restaurant_id)
         if menu is None:
