@@ -1,13 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 
-export const destinations = {
-  Bengaluru: 'Cubbon Park, Bengaluru', Mumbai: 'Gateway of India, Mumbai',
-  Delhi: 'India Gate, Delhi', Hyderabad: 'Charminar, Hyderabad',
-  Chennai: 'Marina Beach, Chennai', Pune: 'Shaniwar Wada, Pune',
-} as const
+export const cities = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Chennai', 'Pune'] as const
 
 export type Profile = {
-  city: keyof typeof destinations
+  city: typeof cities[number]
   address: string | null
   coordinates: { lat: number; lng: number } | null
   diet: 'veg' | 'jain' | 'eggetarian' | 'nonveg'
@@ -19,17 +15,23 @@ export type CartItem = { dish_id: string; name: string; quantity: number; unit_p
 export type Cart = {
   items: CartItem[]; subtotal: number; revision: number; passed_checks: string[]
 }
+export type CartStatus = {
+  cart: Cart; checkout: { destination: string }; checkout_revision: number
+}
 export type Review = {
   review_id: string
   stage: 'preview' | 'additional_approval'
   expires_at: string
-  summary: { destination: string; eta_minutes: number | null; total: number; cart_revision: number }
+  summary: {
+    destination: string; eta_minutes: number | null; total: number
+    cart_revision: number; checkout_revision: number
+  }
 }
 export type Order = { order_id: string; status: string; summary: Review['summary'] }
 export type Trace = { name: string; outcome: string }
 export type Turn = { reply: string; review: Review | null; order: Order | null; cart: Cart; error: string | null }
 type ChatEvent = { type: 'tool'; tool: Trace } | { type: 'reply'; turn: Turn } |
-  { type: 'error'; message: string }
+  { type: 'reply_delta'; text: string } | { type: 'error'; code: 'chat_unavailable'; message: string }
 
 export async function api(client: SupabaseClient, path: string, options: RequestInit = {}) {
   const { data, error } = await client.auth.getSession()
@@ -48,7 +50,7 @@ export async function api(client: SupabaseClient, path: string, options: Request
 
 export async function chatStream(
   client: SupabaseClient, message: string, reviewId: string | null, signal: AbortSignal,
-  onTool: (trace: Trace) => void,
+  onTool: (trace: Trace) => void, onReply: (text: string) => void,
 ): Promise<Turn> {
   const response = await api(client, '/api/chat/stream', {
     method: 'POST', signal, body: JSON.stringify({ message, review_id: reviewId }),
@@ -66,6 +68,7 @@ export async function chatStream(
       for (const line of lines) {
         const event: ChatEvent = JSON.parse(line)
         if (event.type === 'tool') onTool(event.tool)
+        if (event.type === 'reply_delta') onReply(event.text)
         if (event.type === 'error') throw new Error(event.message)
         if (event.type === 'reply') return event.turn
       }

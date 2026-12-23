@@ -15,7 +15,7 @@ The local service needs no model API key or web login. Evaluation profiles, toke
 
 ### React sign-in and delivery profiles
 
-Use a local Supabase stack or an existing, authorized Supabase project with email/password Auth enabled. Apply the [customer profile migration](supabase/migrations/20261223105652_customer_profiles.sql) to that database. Set the Supabase Auth Site URL and allowed redirect URL to the origin that serves React, for example `http://127.0.0.1:8000` when running locally. If email confirmation is enabled, open the confirmation link in the same browser that started sign-up.
+Use Node 22.19 or newer and a local or authorized existing Supabase project with email/password Auth enabled. Set the Supabase Auth Site URL and allowed redirect URL to the origin that serves React, for example `http://127.0.0.1:8000` when running locally. If email confirmation is enabled, open the confirmation link in the same browser that started sign-up. Apply the [customer profile migration](supabase/migrations/20261223105652_customer_profiles.sql) to the database.
 
 Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in `.env` using the project's public URL and `sb_publishable_` key. The browser uses this public key. The server verifies the resulting session with Supabase Auth and reads or saves the profile in PostgreSQL under the customer's row-level security policy. A blank delivery address uses the city's demo destination. Optional coordinates enable a delivery estimate for custom addresses.
 
@@ -26,7 +26,7 @@ npm run build --prefix web
 uv run --locked uvicorn twiggy_genie.app:app --env-file .env
 ```
 
-Open `http://127.0.0.1:8000/`. Create an account, sign in, and save a delivery profile before opening the cart. The app streams completed tool names and outcomes, then the reply and any revised Order preview. The preview shows total, destination, and ETA. Direct Commerce API calls, MCP, and chat use the same cart for a signed-in customer. The profile persists across server restarts. Carts, orders, and chat turns currently live in one FastAPI worker's memory.
+Open `http://127.0.0.1:8000/`. Create an account, sign in, and save a delivery profile before opening the cart. Chat streams reply text and completed tool outcomes. The Order preview shows total, destination, and ETA. Direct Commerce API calls, MCP, and chat use the same cart for a signed-in customer. The profile persists across server restarts. Carts, orders, and chat turns currently live in one FastAPI worker's memory.
 
 To connect Inspector to this account, copy the MCP token from the signed-in header and paste it into Inspector's bearer field. Keep the token private. It can act on that cart until it expires. See the [Pune walkthrough](docs/demo.md#react-and-mcp-inspector) for the two-client checkout rehearsal.
 

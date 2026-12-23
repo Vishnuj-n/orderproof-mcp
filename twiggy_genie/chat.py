@@ -51,6 +51,13 @@ APPROVAL = re.compile(
     re.IGNORECASE,
 )
 EMPTY_CART_QUESTION = "Which dish would you like to add?"
+REFUSAL_EXPLANATIONS = {
+    "allergen_conflict": "A dish conflicts with your listed allergens.",
+    "diet_conflict": "A dish conflicts with your saved diet.",
+    "budget_exceeded": "The cart exceeds your saved budget.",
+    "order_limit_exceeded": "The cart exceeds your order limit.",
+    "restaurant_closed": "The restaurant is closed.",
+}
 
 
 class ChatRequest(BaseModel):
@@ -72,9 +79,19 @@ class ToolTrace(BaseModel):
     outcome: str
 
 
-TOOL_OBSERVER: ContextVar[Callable[[ToolTrace], None] | None] = ContextVar(
-    "tool_observer", default=None
-)
+@dataclass
+class ChatObserver:
+    on_tool: Callable[[ToolTrace], None]
+    on_reply: Callable[[str], None]
+    _sent: int = field(default=0, init=False)
+
+    def publish_reply(self, reply: str) -> None:
+        for start in range(self._sent, len(reply), 80):
+            self.on_reply(reply[start : start + 80])
+        self._sent = len(reply)
+
+
+TURN_OBSERVER: ContextVar[ChatObserver | None] = ContextVar("turn_observer", default=None)
 
 
 class ModelUsage(BaseModel):
@@ -87,14 +104,17 @@ class ModelUsage(BaseModel):
     error_status: int | None = None
 
 
-class ChatTurn(BaseModel):
+class ChatTurnDetails(BaseModel):
     reply: str = ""
     cart: Cart
     review: ChatReview | None = None
     order: PlacedOrder | None = None
+    error: str | None = None
+
+
+class ChatTurn(ChatTurnDetails):
     tools: list[ToolTrace] = Field(default_factory=list)
     usage: ModelUsage = Field(default_factory=ModelUsage)
-    error: str | None = None
 
 
 class MenuQuery(BaseModel):
@@ -155,13 +175,16 @@ class ChatController:
 
     async def turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest,
-        *, on_tool: Callable[[ToolTrace], None] | None = None,
+        *, observer: ChatObserver | None = None,
     ) -> ChatTurn:
-        observer = TOOL_OBSERVER.set(on_tool)
+        context = TURN_OBSERVER.set(observer)
         try:
-            return await self._turn(customer, token, request)
+            turn = await self._turn(customer, token, request)
+            if observer is not None:
+                observer.publish_reply(turn.reply)
+            return turn
         finally:
-            TOOL_OBSERVER.reset(observer)
+            TURN_OBSERVER.reset(context)
 
     async def _turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest
@@ -410,17 +433,14 @@ class ChatController:
             turn.reply = "Your cart is empty."
 
     async def _recover(self, session: ClientSession, turn: ChatTurn, args: BaseModel) -> None:
-        explanations = {
-            "allergen_conflict": "The dish conflicts with your listed allergens.",
-            "diet_conflict": "The dish conflicts with your saved diet.",
-            "budget_exceeded": "That change exceeds your saved budget.",
-        }
-        turn.reply = explanations.get(turn.error, "The requested cart change was refused.")
+        turn.reply = REFUSAL_EXPLANATIONS.get(turn.error or "", "The requested cart change was refused.")
         if not isinstance(args, ChatAddition) or turn.error not in {
             "allergen_conflict",
             "diet_conflict",
         }:
             return
+        if observer := TURN_OBSERVER.get():
+            observer.publish_reply(turn.reply)
         results = SearchResults.model_validate(
             await self._call(
                 session, turn.tools, "search_restaurants", {"query": args.restaurant_id}
@@ -439,9 +459,8 @@ class ChatController:
             return
         if "code" in payload:
             turn.error = payload["code"]
-            turn.reply = (
-                "An order preview is unavailable. Check your cart before requesting another."
-            )
+            reason = REFUSAL_EXPLANATIONS.get(turn.error or "", "An order preview is unavailable.")
+            turn.reply = f"{reason} Your cart is unchanged."
             return
         preview = OrderPreview.model_validate(payload)
         turn.cart = Cart.model_validate(await self._call(session, turn.tools, "view_cart"))
@@ -465,8 +484,8 @@ class ChatController:
             outcome = code if re.fullmatch(r"[a-z_]{1,40}", code) else "tool_error"
         tool_trace = ToolTrace(name=name, outcome=outcome)
         trace.append(tool_trace)
-        if observer := TOOL_OBSERVER.get():
-            observer(tool_trace)
+        if observer := TURN_OBSERVER.get():
+            observer.on_tool(tool_trace)
         if result.is_error:
             return {"code": outcome}
         # Bound what the provider sees. Validated catalog records omit descriptions.

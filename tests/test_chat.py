@@ -172,10 +172,16 @@ def test_signed_in_chat_stream_and_mcp_share_the_pune_cart(local_chat):
                 events = [json.loads(line) for line in lines]
                 assert events[0] == {"type": "tool", "tool": {"name": "view_cart", "outcome": "ok"}}
                 assert events[-1]["type"] == "reply"
+                chunks = [event["text"] for event in events if event["type"] == "reply_delta"]
+                assert "".join(chunks) == events[-1]["turn"]["reply"]
                 return events[:-1], events[-1]["turn"]
 
-            tools, blocked = await stream("Add peanut chikki from Chaat Point 23")
-            assert any(event["tool"]["outcome"] == "allergen_conflict" for event in tools)
+            events, blocked = await stream("Add peanut chikki from Chaat Point 23")
+            assert any(event.get("tool", {}).get("outcome") == "allergen_conflict" for event in events)
+            first_reply = next(i for i, event in enumerate(events) if event["type"] == "reply_delta")
+            alternatives = next(i for i, event in enumerate(events)
+                                if event.get("tool", {}).get("name") == "search_restaurants")
+            assert first_reply < alternatives
             assert blocked["cart"]["items"] == []
             _, added = await stream(DEMO_CUSTARD)
             assert added["review"]["summary"]["eta_minutes"] > 0

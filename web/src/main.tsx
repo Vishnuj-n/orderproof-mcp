@@ -4,8 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { createClient } from '@supabase/supabase-js'
 import type { Session, SupabaseClient } from '@supabase/supabase-js'
 import { ProfileForm, SignIn } from './account'
-import { api, chatStream, destinations, errorMessage, money } from './api'
-import type { Cart, Order, Profile, Review, Trace } from './api'
+import { api, chatStream, errorMessage, money } from './api'
+import type { Cart, CartStatus, Order, Profile, Review, Trace } from './api'
 import './style.css'
 
 const checkLabels: Record<string, string> = {
@@ -97,15 +97,18 @@ function Ordering({ client, profile, onProfile }: {
   client: SupabaseClient; profile: Profile; onProfile: (profile: Profile) => void
 }) {
   const [cart, setCart] = useState<Cart | null>(null)
+  const [checkout, setCheckout] = useState<Omit<CartStatus, 'cart'> | null>(null)
   const [review, setReview] = useState<Review | null>(null)
   const [order, setOrder] = useState<Order | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
   const [trace, setTrace] = useState<Trace[]>([])
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
+  const [streamedReply, setStreamedReply] = useState('')
   const [error, setError] = useState('')
   const [cartError, setCartError] = useState('')
   const request = useRef<AbortController | null>(null)
+  const cartGeneration = useRef(0)
   const transcript = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -113,11 +116,15 @@ function Ordering({ client, profile, onProfile }: {
     const syncCart = async () => {
       if (request.current || current) return
       const abort = new AbortController()
+      const generation = cartGeneration.current
       current = abort
       try {
-        const next: Cart = await (await api(client, '/api/cart', { signal: abort.signal })).json()
-        if (!abort.signal.aborted && !request.current) {
-          setCart(previous => previous && previous.revision > next.revision ? previous : next)
+        const { cart: next, ...checkout }: CartStatus = await (
+          await api(client, '/api/cart/status', { signal: abort.signal })
+        ).json()
+        if (!abort.signal.aborted && generation === cartGeneration.current) {
+          setCart(next)
+          setCheckout(checkout)
           setCartError('')
         }
       } catch (error) {
@@ -139,32 +146,39 @@ function Ordering({ client, profile, onProfile }: {
 
   useEffect(() => {
     if (transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight
-  }, [messages, sending])
+  }, [messages, sending, streamedReply])
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const message = draft.trim()
     if (!message || request.current) return
-    setDraft('')
-    void send(message, activeReview?.review_id ?? null)
+    void send(message, activeReview?.review_id ?? null, true)
   }
 
-  async function send(message: string, reviewId: string | null = null) {
+  async function send(message: string, reviewId: string | null = null, clearDraft = false) {
     if (request.current) return
     const abort = new AbortController()
     request.current = abort
+    cartGeneration.current++
     setSending(true)
     setError('')
     setTrace([])
+    setStreamedReply('')
     setMessages(previous => [...previous, { role: 'customer', text: message }])
     try {
       const turn = await chatStream(client, message, reviewId, abort.signal,
-        tool => setTrace(previous => [...previous, tool]))
+        tool => setTrace(previous => [...previous, tool]),
+        text => setStreamedReply(previous => previous + text))
       if (abort.signal.aborted) return
       setMessages(previous => [...previous, { role: 'genie', text: turn.reply }])
       setCart(turn.cart)
       setCartError('')
       setReview(turn.review)
+      if (turn.review) {
+        const { destination, checkout_revision } = turn.review.summary
+        setCheckout({ checkout: { destination }, checkout_revision })
+      }
+      if (clearDraft) setDraft(current => current.trim() === message ? '' : current)
       if (turn.order) setOrder(turn.order)
       if (turn.error === 'stale_preview') setError('The cart or delivery changed. Review it again.')
     } catch (error) {
@@ -174,12 +188,17 @@ function Ordering({ client, profile, onProfile }: {
       }
     } finally {
       request.current = null
-      if (!abort.signal.aborted) setSending(false)
+      if (!abort.signal.aborted) {
+        setSending(false)
+        setStreamedReply('')
+      }
     }
   }
 
-  const activeReview = review && review.summary.cart_revision === cart?.revision ? review : null
-  const destination = activeReview?.summary.destination ?? profile.address ?? destinations[profile.city]
+  const activeReview = review && review.summary.cart_revision === cart?.revision &&
+    review.summary.checkout_revision === checkout?.checkout_revision &&
+    review.summary.destination === checkout?.checkout.destination ? review : null
+  const destination = checkout?.checkout.destination
 
   return <main className="workspace">
     <section className="panel chat" aria-labelledby="chat-heading">
@@ -194,7 +213,9 @@ function Ordering({ client, profile, onProfile }: {
         {messages.map((message, index) => <p key={index} className={`message ${message.role}`}>
           <span className="sr-only">{message.role === 'genie' ? 'Genie' : 'You'} </span>{message.text}
         </p>)}
-        {sending && <p className="message genie muted">Genie is working…</p>}
+        {sending && (streamedReply
+          ? <p className="message genie" aria-live="off">{streamedReply}</p>
+          : <p className="message genie muted">Genie is working…</p>)}
       </div>
       <form className="composer" onSubmit={onSubmit}>
         {error && <p className="error" role="alert">{error}</p>}
@@ -217,13 +238,13 @@ function Ordering({ client, profile, onProfile }: {
               <strong>{money(item.unit_price * item.quantity)}</strong></li>
           )}</ul>}
           <dl className="order-facts">
-            <div><dt>Delivery</dt><dd>{destination}</dd></div>
+            {destination && <div><dt>Delivery</dt><dd>{destination}</dd></div>}
             {activeReview && <div><dt>ETA</dt><dd>{activeReview.summary.eta_minutes === null
               ? 'Unavailable for this address' : `${activeReview.summary.eta_minutes} min`}</dd></div>}
             {cart && <div className="total"><dt>{activeReview ? 'Total' : 'Subtotal'}</dt>
               <dd>{money(activeReview?.summary.total ?? cart.subtotal)}</dd></div>}
           </dl>
-          {!activeReview && review && <p className="error" role="status">The cart changed. Review it again.</p>}
+          {!activeReview && review && <p className="error" role="status">Cart or delivery details changed. Review them again.</p>}
           {activeReview ? <button className="primary full-width" disabled={sending || !!cartError}
             onClick={() => void send('Place the order', activeReview.review_id)}>
             {activeReview.stage === 'additional_approval' ? 'Approve high-value order' : 'Approve and place order'}
@@ -249,6 +270,7 @@ function Ordering({ client, profile, onProfile }: {
       <details className="panel panel-body profile">
         <summary>Delivery profile</summary>
         <ProfileForm client={client} profile={profile} disabled={sending} onSave={saved => {
+          cartGeneration.current++
           onProfile(saved); setReview(null)
         }} />
       </details>

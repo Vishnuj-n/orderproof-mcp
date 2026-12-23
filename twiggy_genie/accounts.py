@@ -1,6 +1,8 @@
+from asyncio import Lock
 from os import environ
 from typing import Annotated
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -10,6 +12,10 @@ from twiggy_genie.evaluation import DEMO_ADDRESSES, EvaluationCustomer, Evaluati
 
 class CustomerProfile(EvaluationProfile):
     model_config = ConfigDict(extra="forbid")
+    budget: int = Field(ge=0, le=9_007_199_254_740_991, strict=True)
+
+    def customer(self, owner: UUID) -> EvaluationCustomer:
+        return EvaluationCustomer(owner, self, self.address or DEMO_ADDRESSES[self.city])
 
 
 class SavedProfile(CustomerProfile):
@@ -32,6 +38,7 @@ class InvalidSession(Exception):
 class SupabaseAccounts:
     def __init__(self, config: BrowserAuthConfig, transport: httpx.AsyncBaseTransport | None):
         self.config = config
+        self._locks: WeakValueDictionary[UUID, Lock] = WeakValueDictionary()
         self._http = httpx.AsyncClient(
             base_url=config.url,
             headers={"apikey": config.publishable_key},
@@ -56,6 +63,9 @@ class SupabaseAccounts:
 
     async def close(self) -> None:
         await self._http.aclose()
+
+    def customer_lock(self, owner: UUID) -> Lock:
+        return self._locks.setdefault(owner, Lock())
 
     async def _request(self, method: str, path: str, token: str, **kwargs) -> httpx.Response:
         try:
@@ -105,9 +115,6 @@ class SupabaseAccounts:
             raise SupabaseUnavailable
         return CustomerProfile.model_validate(rows[0].model_dump(exclude={"user_id"}))
 
-    async def customer(self, token: str) -> EvaluationCustomer | None:
-        owner = await self.verify(token)
+    async def customer(self, owner: UUID, token: str) -> EvaluationCustomer | None:
         profile = await self.profile(owner, token)
-        if profile is None:
-            return None
-        return EvaluationCustomer(owner, profile, profile.address or DEMO_ADDRESSES[profile.city])
+        return profile.customer(owner) if profile is not None else None

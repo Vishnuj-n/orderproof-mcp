@@ -101,6 +101,12 @@ class CheckoutSettings(BaseModel):
     order_limit: int | None = None
 
 
+class CartStatus(BaseModel):
+    cart: Cart
+    checkout: CheckoutSettings
+    checkout_revision: int
+
+
 @dataclass(frozen=True)
 class CheckoutState:
     settings: CheckoutSettings
@@ -113,6 +119,7 @@ class OrderSummary(BaseModel):
 
     restaurant_id: RestaurantId
     cart_revision: int
+    checkout_revision: int
     items: tuple[CartItem, ...]
     total: int
     destination: str
@@ -215,6 +222,19 @@ class Commerce:
         with self._lock:
             return self._current_cart(customer)
 
+    def cart_status(self, customer: EvaluationCustomer) -> CartStatus:
+        with self._lock:
+            checkout = self._current_checkout(customer)
+            return CartStatus(
+                cart=self._current_cart(customer), checkout=checkout.settings,
+                checkout_revision=checkout.revision,
+            )
+
+    def profile_changed(self, customer: EvaluationCustomer) -> None:
+        with self._lock:
+            checkout = self._current_checkout(customer)
+            self._checkout[customer.id] = replace(checkout, revision=checkout.revision + 1)
+
     def add_to_cart(self, customer: EvaluationCustomer, addition: CartAddition) -> Cart:
         with self._lock:
             cart = self._current_cart(customer)
@@ -264,7 +284,7 @@ class Commerce:
     def preview_order(self, customer: EvaluationCustomer) -> OrderPreview:
         with self._lock:
             checkout = self._current_checkout(customer)
-            summary = self._order_summary(customer, self._current_cart(customer), checkout.settings)
+            summary = self._order_summary(customer, self._current_cart(customer), checkout)
             self._check_checkout_budget(customer, summary)
             preview = OrderPreview(
                 confirmation_id=token_urlsafe(32),
@@ -302,7 +322,7 @@ class Commerce:
                 confirmation.state = "stale"
                 raise stale
             try:
-                summary = self._order_summary(customer, cart, checkout.settings)
+                summary = self._order_summary(customer, cart, checkout)
             except CartError as error:
                 confirmation.state = "stale"
                 raise stale from error
@@ -387,8 +407,9 @@ class Commerce:
         return current
 
     def _order_summary(
-        self, customer: EvaluationCustomer, cart: Cart, settings: CheckoutSettings
+        self, customer: EvaluationCustomer, cart: Cart, checkout: CheckoutState
     ) -> OrderSummary:
+        settings = checkout.settings
         if cart.restaurant_id is None or not cart.items:
             raise CartError("empty_cart", "Add a dish before requesting an order preview.")
         menu = self._menus.get(cart.restaurant_id)
@@ -406,6 +427,7 @@ class Commerce:
         return OrderSummary(
             restaurant_id=cart.restaurant_id,
             cart_revision=cart.revision,
+            checkout_revision=checkout.revision,
             items=tuple(items),
             total=sum(item.unit_price * item.quantity for item in items),
             destination=settings.destination,

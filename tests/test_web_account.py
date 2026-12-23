@@ -75,9 +75,34 @@ def test_verified_accounts_reopen_only_their_own_saved_profiles(monkeypatch):
             },
         )
         assert stale.json()["detail"]["code"] == "stale_preview"
+        assert client.get("/api/cart", headers=alice_headers).json() == added.json()
+        assert client.get("/api/orders", headers=alice_headers).json() == []
         new_preview = client.post("/api/orders/preview", headers=alice_headers).json()
         assert new_preview["summary"]["destination"] == profile["address"]
         assert new_preview["summary"]["order_limit"] == 250
+        second = client.get("/api/cart/status", headers=alice_headers).json()
+        assert second["checkout_revision"] > previous["summary"]["checkout_revision"]
+        assert second["checkout"]["destination"] == profile["address"]
+
+        other_address = {**profile, "address": "Shaniwar Wada, Pune"}
+        assert (
+            client.put("/api/profile", headers=alice_headers, json=other_address).status_code == 200
+        )
+        assert client.put("/api/profile", headers=alice_headers, json=profile).status_code == 200
+        old_details = {"confirmation_id": new_preview["confirmation_id"]}
+        stale_round_trip = client.post("/api/orders", headers=alice_headers, json=old_details)
+        assert stale_round_trip.json()["detail"]["code"] == "stale_preview"
+        assert client.get("/api/orders", headers=alice_headers).json() == []
+
+        fresh = client.post("/api/orders/preview", headers=alice_headers).json()
+        approval = {"confirmation_id": fresh["confirmation_id"]}
+        placed = client.post("/api/orders", headers=alice_headers, json=approval).json()["result"]
+        retried = client.post("/api/orders", headers=alice_headers, json=approval)
+        assert retried.json()["detail"]["code"] == "confirmation_used"
+        orders = client.get("/api/orders", headers=alice_headers).json()
+        assert [order["order_id"] for order in orders] == [placed["order_id"]]
+        assert placed["summary"]["destination"] == profile["address"]
+        assert client.get("/api/cart", headers=alice_headers).json()["items"] == []
 
     with TestClient(create_app(supabase_transport=transport)) as client:
         response = client.get("/api/profile", headers={"Authorization": "Bearer alice-new"})
