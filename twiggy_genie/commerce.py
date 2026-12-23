@@ -27,6 +27,16 @@ AddQuantity = Annotated[int, Field(strict=True, gt=0)]
 EditQuantity = Annotated[int, Field(strict=True, ge=0)]
 OrderLimit = Annotated[int, Field(strict=True, ge=0)]
 type CartCheck = Literal["diet", "listed_allergens", "restaurant_open", "default_budget"]
+type OrderStatus = Literal[
+    "PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"
+]
+
+DELIVERY_STAGES: tuple[tuple[int, OrderStatus], ...] = (
+    (180, "DELIVERED"),
+    (120, "OUT_FOR_DELIVERY"),
+    (60, "PREPARING"),
+    (30, "ACCEPTED"),
+)
 
 CONFIRMATION_LIFETIME = timedelta(minutes=5)
 HIGH_VALUE_THRESHOLD = 2000
@@ -138,7 +148,7 @@ class PlacedOrder(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     kind: Literal["placed"] = "placed"
-    status: Literal["PLACED"] = "PLACED"
+    status: OrderStatus = "PLACED"
     order_id: UUID
     placed_at: datetime
     summary: OrderSummary
@@ -172,7 +182,7 @@ class Commerce:
         self._carts: dict[UUID, Cart] = {}
         self._checkout: dict[UUID, CheckoutState] = {}
         self._confirmations: dict[str, Confirmation] = {}
-        self._orders: dict[UUID, list[PlacedOrder]] = {}
+        self._orders: dict[UUID, dict[UUID, PlacedOrder]] = {}
         self._lock = Lock()
 
     def get_menu(self, restaurant_id: str, query: str | None = None) -> Menu:
@@ -297,14 +307,53 @@ class Commerce:
                 return Placement(result=challenge)
 
             order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
-            self._orders.setdefault(customer.id, []).append(order)
+            self._orders.setdefault(customer.id, {})[order.order_id] = order
             self._carts[customer.id] = Cart(revision=cart.revision + 1)
             confirmation.state = "used"
             return Placement(result=order)
 
     def list_orders(self, customer: EvaluationCustomer) -> list[PlacedOrder]:
         with self._lock:
-            return self._orders.get(customer.id, []).copy()
+            now = self._clock()
+            return [
+                self._delivery_status(order, now)
+                for order in self._orders.get(customer.id, {}).values()
+            ]
+
+    def track_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
+        with self._lock:
+            order = self._owned_order(customer, order_id)
+            return self._delivery_status(order, self._clock())
+
+    def cancel_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
+        with self._lock:
+            order = self._owned_order(customer, order_id)
+            if order.status == "CANCELLED":
+                return order
+            current = self._delivery_status(order, self._clock())
+            if current.status not in ("PLACED", "ACCEPTED"):
+                raise CartError(
+                    "cancellation_unavailable", "Cancellation closes when preparation begins."
+                )
+            cancelled = order.model_copy(update={"status": "CANCELLED"})
+            self._orders[customer.id][order_id] = cancelled
+            return cancelled
+
+    def _owned_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
+        order = self._orders.get(customer.id, {}).get(order_id)
+        if order is None:
+            raise CartError("unknown_order", "Order not found.")
+        return order
+
+    @staticmethod
+    def _delivery_status(order: PlacedOrder, now: datetime) -> PlacedOrder:
+        if order.status == "CANCELLED":
+            return order
+        elapsed = (now - order.placed_at).total_seconds()
+        for seconds, status in DELIVERY_STAGES:
+            if elapsed >= seconds:
+                return order.model_copy(update={"status": status})
+        return order
 
     def _current_cart(self, customer: EvaluationCustomer) -> Cart:
         return self._carts.get(customer.id) or Cart()

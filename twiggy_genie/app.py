@@ -4,6 +4,7 @@ from datetime import datetime
 from os import environ
 from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -209,6 +210,24 @@ def create_app(
         except CartError as error:
             return mcp_refusal(error)
 
+    @mcp.tool()
+    def track_order(ctx: Context, order_id: UUID) -> Annotated[CallToolResult, PlacedOrder]:
+        """Read the current delivery status of your order."""
+        reject_unknown_arguments(ctx, {"order_id"})
+        try:
+            return mcp_result(commerce.track_order(mcp_customer(), order_id))
+        except CartError as error:
+            return mcp_refusal(error)
+
+    @mcp.tool()
+    def cancel_order(ctx: Context, order_id: UUID) -> Annotated[CallToolResult, PlacedOrder]:
+        """Cancel your order before preparation begins."""
+        reject_unknown_arguments(ctx, {"order_id"})
+        try:
+            return mcp_result(commerce.cancel_order(mcp_customer(), order_id))
+        except CartError as error:
+            return mcp_refusal(error)
+
     mcp_app = mcp.streamable_http_app(json_response=True, stateless_http=True)
 
     @asynccontextmanager
@@ -265,7 +284,7 @@ def create_app(
     @app.exception_handler(CartError)
     async def cart_error(_: Request, error: CartError) -> JSONResponse:
         refusal = CommerceRefusal(code=error.code, message=str(error))
-        status_code = 404 if error.code == "unknown_restaurant" else 422
+        status_code = 404 if error.code in {"unknown_restaurant", "unknown_order"} else 422
         return JSONResponse(status_code=status_code, content={"detail": refusal.model_dump()})
 
     @app.get("/api/restaurants")
@@ -325,6 +344,18 @@ def create_app(
         customer: Annotated[EvaluationCustomer, Depends(http_customer)],
     ) -> list[PlacedOrder]:
         return commerce.list_orders(customer)
+
+    @app.get("/api/orders/{order_id}")
+    def read_order(
+        order_id: UUID, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+    ) -> PlacedOrder:
+        return commerce.track_order(customer, order_id)
+
+    @app.post("/api/orders/{order_id}/cancel")
+    def cancel_owned_order(
+        order_id: UUID, customer: Annotated[EvaluationCustomer, Depends(http_customer)]
+    ) -> PlacedOrder:
+        return commerce.cancel_order(customer, order_id)
 
     @app.post("/api/eval/token")
     async def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:

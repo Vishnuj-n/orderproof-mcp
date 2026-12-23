@@ -89,6 +89,19 @@ An order above ₹2,000 returns `result.kind` set to `additional_approval_requir
 
 Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limit` in whole rupees. Send `{"order_limit":null}` to clear the explicit cap. The default budget still applies.
 
+## Track or cancel an order
+
+Pass the `order_id` returned by placement and use the same evaluation bearer to track or cancel the order.
+
+| Action | MCP tool | Commerce API |
+| --- | --- | --- |
+| Track an order | `track_order` | `GET /api/orders/{order_id}` |
+| Cancel an order | `cancel_order` | `POST /api/orders/{order_id}/cancel` |
+
+The simulator starts at `PLACED` and reports `ACCEPTED` after 30 seconds, `PREPARING` after 60 seconds, `OUT_FOR_DELIVERY` after 120 seconds, and `DELIVERED` after 180 seconds. The order list also shows the current status. The delivery simulation uses a fixed schedule independent of the preview's estimated delivery time.
+
+Cancellation is available until preparation begins, strictly before 60 seconds after placement. Cancelling returns `CANCELLED`, which remains the status on future reads and cancellation retries for the life of the server process. After the cutoff, the service returns `cancellation_unavailable`. An unknown order ID or one owned by another customer returns `unknown_order`.
+
 ## Chat and the first experiment
 
 `POST /api/chat` uses the same bearer and cart as MCP Inspector. Send `{"message":"Fruit Custard Special from R023 cart mein daal do."}`. A successful edit returns the server-owned cart and a `review` with the order summary, destination, ETA, and a chat review ID. Display that summary and send its `review_id` with the customer's exact approval, such as `Haan, ab order kar do.` If the customer requests an edit, show the new review and ask again. A high-value order returns a second review that needs a separate approval.
@@ -103,4 +116,4 @@ Model requests are disabled by default. Follow the [ten-case experiment and rehe
 uv run --locked python -m pytest
 ```
 
-The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They cover credentials, original catalog IDs, search filters and ETA, local alternatives, cart isolation, dietary and budget checks, shared cart edits, and checkout confirmations.
+The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They cover credentials, original catalog IDs, search filters and ETA, local alternatives, cart isolation, dietary and budget checks, shared cart edits, checkout confirmations, order tracking, and cancellation.

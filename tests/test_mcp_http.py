@@ -5,6 +5,9 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import uuid4
 
 import httpx
 import httpx2
@@ -17,8 +20,15 @@ PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Pune", "budget": 500
 
 
 @pytest.fixture(scope="module")
-def base_url() -> Iterator[str]:
-    from twiggy_genie.app import app
+def order_clock() -> list[datetime]:
+    return [datetime(2026, 12, 22, tzinfo=UTC)]
+
+
+@pytest.fixture(scope="module")
+def base_url(order_clock: list[datetime]) -> Iterator[str]:
+    from twiggy_genie.app import create_app
+
+    app = create_app(checkout_clock=lambda: order_clock[0])
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -49,6 +59,16 @@ def issue_token(client: httpx.Client, **profile_changes: object) -> str:
     return token
 
 
+def place_custard_order(http: httpx.Client) -> dict[str, Any]:
+    http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status()
+    preview = http.post("/api/orders/preview").raise_for_status().json()
+    return (
+        http.post("/api/orders", json={"confirmation_id": preview["confirmation_id"]})
+        .raise_for_status()
+        .json()["result"]
+    )
+
+
 @asynccontextmanager
 async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
     async with (
@@ -63,6 +83,109 @@ async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
 def test_eval_issues_fresh_credentials_for_identical_profiles(base_url: str) -> None:
     with httpx.Client(base_url=base_url) as client:
         assert issue_token(client) != issue_token(client)
+
+
+def test_tracking_shows_each_delivery_status(base_url: str, order_clock: list[datetime]) -> None:
+    started_at = order_clock[0]
+
+    async def track() -> None:
+        async with mcp_client(base_url, token) as client:
+            for seconds, status in (
+                (0, "PLACED"),
+                (30, "ACCEPTED"),
+                (60, "PREPARING"),
+                (120, "OUT_FOR_DELIVERY"),
+                (180, "DELIVERED"),
+                (240, "DELIVERED"),
+            ):
+                order_clock[0] = started_at + timedelta(seconds=seconds)
+                result = await client.call_tool("track_order", {"order_id": order["order_id"]})
+                assert not result.is_error
+                tracked = {**order, "status": status}
+                assert result.structured_content == tracked
+                assert (
+                    http.get(f"/api/orders/{order['order_id']}").raise_for_status().json()
+                    == tracked
+                )
+                assert http.get("/api/orders").raise_for_status().json() == [tracked]
+
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+        http.headers["Authorization"] = f"Bearer {token}"
+        order = place_custard_order(http)
+        asyncio.run(track())
+
+
+def test_cancellation_stops_delivery_only_before_preparation(
+    base_url: str, order_clock: list[datetime]
+) -> None:
+    started_at = order_clock[0]
+
+    async def cancel() -> None:
+        async with mcp_client(base_url, token) as client:
+            order_clock[0] = started_at + timedelta(seconds=59, milliseconds=999)
+            cancelled = await client.call_tool("cancel_order", {"order_id": early_id})
+            assert not cancelled.is_error
+            cancelled_order = {**early_order, "status": "CANCELLED"}
+            assert cancelled.structured_content == cancelled_order
+
+            order_clock[0] = started_at + timedelta(seconds=60)
+            blocked = http.post(f"/api/orders/{late_id}/cancel")
+            assert blocked.status_code == 422
+            assert blocked.json()["detail"]["code"] == "cancellation_unavailable"
+
+            order_clock[0] = started_at + timedelta(minutes=5)
+            assert http.post(f"/api/orders/{early_id}/cancel").raise_for_status().json() == (
+                cancelled_order
+            )
+            tracked = await client.call_tool("track_order", {"order_id": early_id})
+            assert not tracked.is_error
+            assert tracked.structured_content == cancelled_order
+            assert http.get("/api/orders").raise_for_status().json() == [
+                cancelled_order,
+                {**late_order, "status": "DELIVERED"},
+            ]
+
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+        http.headers["Authorization"] = f"Bearer {token}"
+        early_order = place_custard_order(http)
+        late_order = place_custard_order(http)
+        early_id, late_id = early_order["order_id"], late_order["order_id"]
+        asyncio.run(cancel())
+
+
+def test_foreign_orders_look_missing_to_a_second_customer(base_url: str) -> None:
+    async def try_mcp_access() -> None:
+        async with mcp_client(base_url, other_token) as client:
+            for tool in ("track_order", "cancel_order"):
+                foreign = await client.call_tool(tool, {"order_id": order_id})
+                missing = await client.call_tool(tool, {"order_id": missing_id})
+                assert foreign.is_error and missing.is_error
+                assert foreign.structured_content == missing.structured_content == refusal
+
+    with httpx.Client(base_url=base_url) as http:
+        owner_token = issue_token(http)
+        other_token = issue_token(http)
+        http.headers["Authorization"] = f"Bearer {owner_token}"
+        other = {"Authorization": f"Bearer {other_token}"}
+        order = place_custard_order(http)
+        order_id = order["order_id"]
+        missing_id = str(uuid4())
+        refusal = {"code": "unknown_order", "message": "Order not found."}
+        asyncio.run(try_mcp_access())
+
+        for requested_id in (order_id, missing_id):
+            path = f"/api/orders/{requested_id}"
+            for response in (
+                http.get(path, headers=other),
+                http.post(f"{path}/cancel", headers=other),
+            ):
+                assert response.status_code == 404
+                assert response.json() == {"detail": refusal}
+
+        assert http.get("/api/orders", headers=other).raise_for_status().json() == []
+        assert http.get(f"/api/orders/{order_id}").raise_for_status().json() == order
 
 
 def test_checkout_creates_only_the_order_that_was_previewed(base_url: str) -> None:
