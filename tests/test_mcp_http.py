@@ -464,4 +464,152 @@ def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
             assert dishes["D0562"]["price"] == 100
             assert "221B Baker Street" not in result.model_dump_json()
 
+            filtered = await client.call_tool(
+                "get_menu", {"restaurant_id": "R023", "query": "gulab jamun combo"}
+            )
+            assert not filtered.is_error
+            variants = filtered.structured_content
+            assert variants is not None
+            assert {dish["id"]: dish["price"] for dish in variants["dishes"]} == {
+                "D0568": 151,
+                "D0569": 100,
+            }
+            with httpx.Client(
+                base_url=base_url, headers={"Authorization": f"Bearer {token}"}
+            ) as http:
+                response = http.get(
+                    "/api/restaurants/R023/menu", params={"query": "gulab jamun combo"}
+                )
+                assert response.raise_for_status().json() == variants
+
     asyncio.run(read_menu())
+
+
+def test_pune_biryani_search_offers_local_alternatives_without_substituting(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+        http.headers["Authorization"] = f"Bearer {token}"
+        arguments = {"query": "paneer biryani", "cuisine": "Biryani", "max_price": 250}
+
+        async def search() -> None:
+            async with mcp_client(base_url, token) as client:
+                result = await client.call_tool("search_restaurants", arguments)
+                assert not result.is_error
+                payload = result.structured_content
+                assert payload is not None
+                assert payload["city"] == "Pune"
+                assert payload["restaurants"] == []
+                assert payload["code"] == "no_matches"
+                assert "Pune" in payload["message"]
+                assert payload["alternatives"]
+                for alternative in payload["alternatives"]:
+                    assert alternative["restaurant"]["city"] == "Pune"
+                    assert alternative["restaurant"]["is_open"]
+                    for dish in alternative["dishes"]:
+                        assert "paneer" in dish["name"].casefold()
+                        assert dish["veg_type"] == "veg"
+                        assert "peanut" not in dish["allergens"]
+                        assert dish["price"] <= 250
+
+                assert (
+                    http.get("/api/restaurants", params=arguments).raise_for_status().json()
+                    == payload
+                )
+                assert http.get("/api/cart").raise_for_status().json()["revision"] == 0
+
+        asyncio.run(search())
+
+
+def test_dish_search_cannot_complete_dish_name_with_restaurant_words(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http, city="Hyderabad")
+        http.headers["Authorization"] = f"Bearer {token}"
+        result = http.get("/api/restaurants", params={"query": "paneer biryani"})
+        matches = result.raise_for_status().json()["restaurants"]
+        assert matches
+        for match in matches:
+            for dish in match["dishes"]:
+                assert "paneer biryani" in dish["name"].casefold()
+
+
+def test_search_applies_price_rating_diet_and_eta_to_the_same_dish(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(
+            http, address="Customer address, Pune", coordinates={"lat": 18.52841, "lng": 73.93006}
+        )
+        http.headers["Authorization"] = f"Bearer {token}"
+        filters = {
+            "query": "D0562",
+            "cuisine": "desserts",
+            "diet": "jain",
+            "max_price": 100,
+            "min_rating": 4.6,
+            "max_eta_minutes": 18,
+        }
+        result = http.get("/api/restaurants", params=filters).raise_for_status().json()
+        assert [
+            (entry["restaurant"]["id"], [(d["id"], d["eta_minutes"]) for d in entry["dishes"]])
+            for entry in result["restaurants"]
+        ] == [("R023", [("D0562", 18)])]
+
+        for override in ({"max_eta_minutes": 17}, {"min_rating": 4.7}, {"max_price": 99}):
+            response = http.get("/api/restaurants", params={**filters, **override})
+            assert response.raise_for_status().json()["restaurants"] == []
+
+        non_jain = http.get("/api/restaurants", params={**filters, "query": "D0569"})
+        assert non_jain.raise_for_status().json()["restaurants"] == []
+        veg = http.get("/api/restaurants", params={**filters, "query": "D0569", "diet": "veg"})
+        assert veg.raise_for_status().json()["restaurants"][0]["dishes"][0]["id"] == "D0569"
+
+        http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status()
+        preview = http.post("/api/orders/preview").raise_for_status().json()
+        assert preview["summary"]["eta_minutes"] == 18
+
+        http.patch(
+            "/api/checkout/settings", json={"destination": "Another address, Pune"}
+        ).raise_for_status()
+        unknown = http.get("/api/restaurants", params=filters).raise_for_status().json()
+        assert unknown["restaurants"] == unknown["alternatives"] == []
+        assert "known delivery location" in unknown["message"]
+        without_time_limit = {
+            key: value for key, value in filters.items() if key != "max_eta_minutes"
+        }
+        result = http.get("/api/restaurants", params=without_time_limit).raise_for_status().json()
+        assert result["restaurants"][0]["dishes"][0]["eta_minutes"] is None
+        assert (
+            http.post("/api/orders/preview").raise_for_status().json()["summary"]["eta_minutes"]
+            is None
+        )
+
+        http.patch(
+            "/api/checkout/settings", json={"destination": "Shaniwar Wada, Pune"}
+        ).raise_for_status()
+        result = http.get("/api/restaurants", params=without_time_limit).raise_for_status().json()
+        assert result["restaurants"][0]["dishes"][0]["eta_minutes"] == 42
+
+
+def test_catalog_serves_the_original_restaurant_and_dish_ids_across_six_cities(
+    base_url: str,
+) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        http.headers["Authorization"] = f"Bearer {issue_token(http)}"
+        cities = set()
+        dish_ids = set()
+        for number in range(1, 121):
+            restaurant_id = f"R{number:03d}"
+            menu = http.get(f"/api/restaurants/{restaurant_id}/menu").raise_for_status().json()
+            assert menu["restaurant"]["id"] == restaurant_id
+            cities.add(menu["restaurant"]["city"])
+            assert len(menu["dishes"]) == 25
+            for dish in menu["dishes"]:
+                assert dish["restaurant_id"] == restaurant_id
+                dish_ids.add(dish["id"])
+
+        assert cities == {"Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"}
+        assert dish_ids == {f"D{number:04d}" for number in range(1, 3001)}
+
+        closed = http.get("/api/restaurants/R065/menu").raise_for_status().json()
+        assert closed["restaurant"]["is_open"] is False
+        search = http.get("/api/restaurants", params={"query": "R065"}).raise_for_status().json()
+        assert search["restaurants"] == []
+        assert all(entry["restaurant"]["is_open"] for entry in search["alternatives"])

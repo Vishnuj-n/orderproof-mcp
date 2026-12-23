@@ -4,7 +4,7 @@ from os import environ
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -14,9 +14,19 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 
-from twiggy_genie.catalog import Menu, RestaurantId, load_menus
+from twiggy_genie.catalog import (
+    MaximumEta,
+    MaximumPrice,
+    Menu,
+    MinimumRating,
+    RestaurantId,
+    RestaurantSearch,
+    SearchResults,
+    load_menus,
+)
 from twiggy_genie.commerce import (
     AddQuantity,
     Cart,
@@ -33,6 +43,7 @@ from twiggy_genie.commerce import (
     PlaceOrderRequest,
 )
 from twiggy_genie.evaluation import (
+    Diet,
     EvaluationCustomer,
     EvaluationCustomers,
     EvaluationProfile,
@@ -74,7 +85,6 @@ class EvaluationTokenVerifier:
 
 def create_app() -> FastAPI:
     customers = EvaluationCustomers()
-    menus: dict[str, Menu]
     commerce: Commerce
     mcp: MCPServer[None] = MCPServer(
         "Twiggy Genie",
@@ -83,12 +93,17 @@ def create_app() -> FastAPI:
     )
 
     @mcp.tool()
-    def get_menu(restaurant_id: Annotated[RestaurantId, Field(description="Catalog ID")]) -> Menu:
+    def get_menu(
+        ctx: Context,
+        restaurant_id: Annotated[RestaurantId, Field(description="Catalog ID")],
+        query: NonBlank | None = None,
+    ) -> Menu:
         """Read a restaurant's menu with catalog prices and listed allergens."""
-        menu = menus.get(restaurant_id)
-        if menu is None:
-            raise ToolError(f"Unknown restaurant ID: {restaurant_id}")
-        return menu
+        reject_unknown_arguments(ctx, {"restaurant_id", "query"})
+        try:
+            return commerce.get_menu(restaurant_id, query)
+        except CartError as error:
+            raise ToolError(f"{error.code}: {error}") from error
 
     def mcp_customer() -> EvaluationCustomer:
         access_token = get_access_token()
@@ -96,6 +111,28 @@ def create_app() -> FastAPI:
         if customer is None:
             raise ToolError("unauthorized: Supply a valid evaluation bearer token.")
         return customer
+
+    @mcp.tool()
+    def search_restaurants(
+        ctx: Context,
+        query: NonBlank | None = None,
+        cuisine: NonBlank | None = None,
+        diet: Diet | None = None,
+        max_price: MaximumPrice | None = None,
+        min_rating: MinimumRating | None = None,
+        max_eta_minutes: MaximumEta | None = None,
+    ) -> SearchResults:
+        """Find eligible dishes from open restaurants in your city. Ask before substituting alternatives."""
+        reject_unknown_arguments(ctx, RestaurantSearch.model_fields)
+        filters = RestaurantSearch(
+            query=query,
+            cuisine=cuisine,
+            diet=diet,
+            max_price=max_price,
+            min_rating=min_rating,
+            max_eta_minutes=max_eta_minutes,
+        )
+        return commerce.search_restaurants(mcp_customer(), filters)
 
     @mcp.tool()
     def view_cart() -> Cart:
@@ -161,8 +198,9 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal menus, commerce
-        menus = load_menus(Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR))))
+        nonlocal commerce
+        catalog = Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR)))
+        menus = await run_in_threadpool(load_menus, catalog)
         commerce = Commerce(menus)
         async with mcp_app.router.lifespan_context(mcp_app):
             yield
@@ -187,7 +225,23 @@ def create_app() -> FastAPI:
     @app.exception_handler(CartError)
     async def cart_error(_: Request, error: CartError) -> JSONResponse:
         refusal = CommerceRefusal(code=error.code, message=str(error))
-        return JSONResponse(status_code=422, content={"detail": refusal.model_dump()})
+        status_code = 404 if error.code == "unknown_restaurant" else 422
+        return JSONResponse(status_code=status_code, content={"detail": refusal.model_dump()})
+
+    @app.get("/api/restaurants")
+    def find_restaurants(
+        filters: Annotated[RestaurantSearch, Query()],
+        customer: Annotated[EvaluationCustomer, Depends(http_customer)],
+    ) -> SearchResults:
+        return commerce.search_restaurants(customer, filters)
+
+    @app.get("/api/restaurants/{restaurant_id}/menu")
+    def read_menu(
+        restaurant_id: RestaurantId,
+        _customer: Annotated[EvaluationCustomer, Depends(http_customer)],
+        query: NonBlank | None = None,
+    ) -> Menu:
+        return commerce.get_menu(restaurant_id, query)
 
     @app.get("/api/cart")
     def read_cart(customer: Annotated[EvaluationCustomer, Depends(http_customer)]) -> Cart:

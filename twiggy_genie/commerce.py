@@ -8,7 +8,19 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from twiggy_genie.catalog import Dish, Menu, Restaurant, RestaurantId
+from twiggy_genie.catalog import (
+    Dish,
+    Menu,
+    Restaurant,
+    RestaurantId,
+    RestaurantSearch,
+    SearchResults,
+    allows_diet,
+    canonical_allergen,
+    listed_allergen_conflicts,
+    menu_for_query,
+    search_menus,
+)
 from twiggy_genie.evaluation import EvaluationCustomer, NonBlank
 
 AddQuantity = Annotated[int, Field(strict=True, gt=0)]
@@ -21,17 +33,6 @@ HIGH_VALUE_THRESHOLD = 2000
 BUDGET_EXCEEDED_MESSAGE = (
     "Reduce the quantity or choose a cheaper dish to stay within your default budget."
 )
-
-ALLERGEN_ALIASES = {
-    "eggs": "egg",
-    "peanuts": "peanut",
-    "tree_nuts": "tree_nut",
-}
-
-
-def canonical_allergen(tag: str) -> str:
-    normalized = tag.strip().casefold().replace("-", "_").replace(" ", "_")
-    return ALLERGEN_ALIASES.get(normalized, normalized)
 
 
 class CartAddition(BaseModel):
@@ -103,6 +104,7 @@ class OrderSummary(BaseModel):
     items: tuple[CartItem, ...]
     total: int
     destination: str
+    eta_minutes: int | None = None
     order_limit: int | None
 
     @property
@@ -172,6 +174,19 @@ class Commerce:
         self._confirmations: dict[str, Confirmation] = {}
         self._orders: dict[UUID, list[PlacedOrder]] = {}
         self._lock = Lock()
+
+    def get_menu(self, restaurant_id: str, query: str | None = None) -> Menu:
+        menu = self._menus.get(restaurant_id)
+        if menu is None:
+            raise CartError("unknown_restaurant", f"Unknown restaurant ID: {restaurant_id}")
+        return menu_for_query(menu, query)
+
+    def search_restaurants(
+        self, customer: EvaluationCustomer, filters: RestaurantSearch
+    ) -> SearchResults:
+        with self._lock:
+            destination = self._current_checkout(customer).settings.destination
+        return search_menus(self._menus, customer, filters, destination)
 
     def view_cart(self, customer: EvaluationCustomer) -> Cart:
         with self._lock:
@@ -308,15 +323,21 @@ class Commerce:
         if menu is None or menu.restaurant.id != cart.restaurant_id:
             raise CartError("restaurant_unavailable", "Choose another restaurant.")
         items: list[CartItem] = []
+        prep_minutes = 0
         for item in cart.items:
             dish, restaurant = self._find_dish(item.dish_id, (menu,))
             items.append(self._checked_item(customer, restaurant, dish, item.quantity))
+            prep_minutes = max(prep_minutes, dish.prep_minutes)
+        travel = menu.restaurant.delivery_travel_minutes(
+            customer.coordinates_for(settings.destination)
+        )
         return OrderSummary(
             restaurant_id=cart.restaurant_id,
             cart_revision=cart.revision,
             items=tuple(items),
             total=sum(item.unit_price * item.quantity for item in items),
             destination=settings.destination,
+            eta_minutes=prep_minutes + travel if travel is not None else None,
             order_limit=settings.order_limit,
         )
 
@@ -358,17 +379,10 @@ class Commerce:
 
     @staticmethod
     def _check_diet(customer: EvaluationCustomer, dish: Dish) -> None:
-        diet = customer.profile.diet
-        if (
-            (diet == "veg" and dish.veg_type != "veg")
-            or (diet == "jain" and (dish.veg_type != "veg" or not dish.jain_friendly))
-            or (diet == "eggetarian" and dish.veg_type == "nonveg")
-        ):
+        if not allows_diet(customer.profile.diet, dish):
             raise CartError("diet_conflict", "Choose a dish allowed by your diet.")
         allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
-        conflicts = sorted(
-            allergens.intersection(canonical_allergen(tag) for tag in dish.allergens)
-        )
+        conflicts = sorted(listed_allergen_conflicts(allergens, dish))
         if conflicts:
             raise CartError(
                 "allergen_conflict",

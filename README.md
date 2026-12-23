@@ -1,6 +1,6 @@
 # Twiggy Genie
 
-Twiggy Genie serves the organizer's restaurant menus and supports cart edits over authenticated MCP and HTTP.
+Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and supports menu search and cart edits over authenticated MCP and HTTP.
 
 ## Run locally
 
@@ -19,7 +19,7 @@ Copy `.env.example` to `.env` if you do not already have one. Set `GEMINI_API_KE
 
 `twiggy_genie.llm.create_model_client()` returns the async OpenAI SDK client and its model or deployment name for Chat Completions. Environment variables override `.env`. The factory reads settings when called, and client construction makes no model request. The MVP menu service starts independently of the model client.
 
-## Read a menu over MCP
+## Search restaurants and read menus
 
 In a second terminal, issue an evaluation token.
 
@@ -48,6 +48,17 @@ Each request creates a new evaluation customer. `budget` is a whole-rupee defaul
 
 Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8000/mcp`. Set the `Authorization` header to `Bearer <token>` using the issued token. List tools, then call `get_menu` with `{"restaurant_id":"R023"}`. The menu for Chaat Point 23 includes D0558 Peanut Chikki (Large) and D0562 Fruit Custard (Special).
 
+| Action | MCP tool | Commerce API |
+| --- | --- | --- |
+| Search eligible dishes at open restaurants in your city | `search_restaurants` | `GET /api/restaurants` |
+| Read a restaurant's catalog menu and open status | `get_menu` | `GET /api/restaurants/{restaurant_id}/menu` |
+
+Try `search_restaurants` with `{"query":"fruit custard","cuisine":"Desserts","diet":"jain","max_price":150,"min_rating":4,"max_eta_minutes":45}`. You can send the same fields as HTTP query parameters. All six filters are optional. Search matches all query words case-insensitively within a dish's name and ID or within a restaurant's name, ID, and cuisine. `max_price` is a per-dish cap in whole rupees, and `min_rating` applies to the restaurant. Search also respects the profile's diet, listed allergens, and default budget. Menu reads show all catalog dishes by default. Use the optional menu `query` to find a dish by name or ID. Identically named options keep their original dish IDs and individual prices.
+
+A search with no match returns `code: "no_matches"` and may list up to five dishes under `alternatives`. These options stay in the customer's city and honor dietary restrictions, budget, price, rating, and delivery time. They may differ in name or cuisine and require the customer's choice before adding. For example, a Pune search for paneer biryani can return other paneer dishes in Pune.
+
+The simulation estimates travel from the restaurant's catalog coordinates to the current delivery destination using straight-line distance at 20 km/h, rounded up to a whole minute. Dish ETA adds preparation time. The order preview uses the longest preparation time in the cart. The demo destinations above have built-in coordinates. To estimate delivery to a custom evaluation address, supply `address` and `coordinates` with `lat` and `lng` when creating the token. Those coordinates apply only while the destination matches that address. Other free-text addresses are accepted with `eta_minutes` set to `null`, and a time cap excludes dishes without an estimate. No online geocoder or routing service is used.
+
 ## Edit a cart
 
 Use the same bearer token on either interface to work with the same cart.
@@ -72,7 +83,7 @@ Use the same evaluation bearer for the cart, preview, and placement.
 | Place the reviewed order | `place_order` | `POST /api/orders` |
 | List your placed orders | | `GET /api/orders` |
 
-Review the items, quantities, destination, and total in the preview's `summary`. The simulation uses zero delivery fees. Submit only `confirmation_id` to place the reviewed order. If you edit the cart or change the destination, request a fresh preview. Each confirmation expires after five minutes and can be used once. MCP placement refusals include a structured `code` and `message`.
+Review the items, quantities, destination, estimated delivery time, and total in the preview's `summary`. The simulation uses zero delivery fees. Submit only `confirmation_id` to place the reviewed order. If you edit the cart or change the destination, request a fresh preview. Each confirmation expires after five minutes and can be used once. MCP placement refusals include a structured `code` and `message`.
 
 An order above ₹2,000 returns `result.kind` set to `additional_approval_required`. Review the summary again and submit the new confirmation ID after the second approval. A successful placement returns `result.kind` set to `placed` and clears the cart. Direct clients can verify that the approval sequence was followed. The service cannot verify who gave the approval.
 
@@ -84,4 +95,4 @@ Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limi
 uv run --locked python -m pytest
 ```
 
-The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They cover credentials, the Pune menu, cart isolation, dietary and budget checks, shared cart edits, and checkout confirmations.
+The tests start a loopback server and use the official Python MCP client over Streamable HTTP. They cover credentials, original catalog IDs, search filters and ETA, local alternatives, cart isolation, dietary and budget checks, shared cart edits, and checkout confirmations.
