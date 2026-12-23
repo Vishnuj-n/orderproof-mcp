@@ -10,6 +10,7 @@ import httpx
 import httpx2
 import pytest
 import uvicorn
+from jsonschema import validate
 from openai.types.chat import ChatCompletion
 
 from twiggy_genie.app import create_app
@@ -191,6 +192,9 @@ def test_signed_in_chat_stream_and_mcp_share_the_pune_cart(local_chat):
             _, revised = await stream("Actually, do kar do.", added["review"])
             stale = await mcp.call_tool("place_order", {"confirmation_id": old})
             assert stale.is_error and stale.structured_content["code"] == "stale_preview"
+            place_tool = next(tool for tool in (await mcp.list_tools()).tools if tool.name == "place_order")
+            assert place_tool.output_schema is not None
+            validate(stale.structured_content, place_tool.output_schema)
             assert (await http.get("/api/orders", headers=headers)).json() == []
 
             _, approved = await stream(APPROVE, revised["review"])

@@ -20,7 +20,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, RootModel
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 
@@ -86,6 +86,11 @@ class PreviewOrderRequest(BaseModel):
 class CommerceRefusal(BaseModel):
     code: str
     message: str
+
+
+class CommerceToolOutput[T: BaseModel](RootModel[T | CommerceRefusal]):
+    # Legacy MCP's output schema requires an object even when either branch may appear.
+    model_config = ConfigDict(json_schema_extra={"type": "object"})
 
 
 def mcp_result(value: BaseModel) -> CallToolResult:
@@ -212,7 +217,7 @@ def create_app(
         ctx: Context,
         restaurant_id: Annotated[RestaurantId, Field(description="Catalog ID")],
         query: NonBlank | None = None,
-    ) -> Annotated[CallToolResult, Menu]:
+    ) -> Annotated[CallToolResult, CommerceToolOutput[Menu]]:
         """Read a restaurant's menu with catalog prices and listed allergens."""
         reject_unknown_arguments(ctx, {"restaurant_id", "query"})
         try:
@@ -266,7 +271,7 @@ def create_app(
     @mcp.tool()
     async def add_to_cart(
         ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1
-    ) -> Annotated[CallToolResult, Cart]:
+    ) -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
         reject_unknown_arguments(ctx, CartAddition.model_fields)
         try:
@@ -281,7 +286,7 @@ def create_app(
         dish_id: NonBlank,
         quantity: EditQuantity,
         replacement_dish_id: NonBlank | None = None,
-    ) -> Annotated[CallToolResult, Cart]:
+    ) -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Set a line's quantity, remove it at zero, or replace it with another dish."""
         reject_unknown_arguments(ctx, CartEdit.model_fields)
         edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
@@ -291,7 +296,7 @@ def create_app(
             return mcp_refusal(error)
 
     @mcp.tool()
-    async def preview_order(ctx: Context) -> Annotated[CallToolResult, OrderPreview]:
+    async def preview_order(ctx: Context) -> Annotated[CallToolResult, CommerceToolOutput[OrderPreview]]:
         """Review your cart total and delivery destination before asking for approval."""
         reject_unknown_arguments(ctx)
         try:
@@ -302,7 +307,7 @@ def create_app(
     @mcp.tool()
     async def place_order(
         ctx: Context, confirmation_id: NonBlank
-    ) -> Annotated[CallToolResult, Placement]:
+    ) -> Annotated[CallToolResult, CommerceToolOutput[Placement]]:
         """Use the reviewed confirmation ID only after the customer explicitly approves it."""
         reject_unknown_arguments(ctx, PlaceOrderRequest.model_fields)
         try:
@@ -311,7 +316,9 @@ def create_app(
             return mcp_refusal(error)
 
     @mcp.tool()
-    async def track_order(ctx: Context, order_id: UUID) -> Annotated[CallToolResult, PlacedOrder]:
+    async def track_order(
+        ctx: Context, order_id: UUID,
+    ) -> Annotated[CallToolResult, CommerceToolOutput[PlacedOrder]]:
         """Read the current delivery status of your order."""
         reject_unknown_arguments(ctx, {"order_id"})
         try:
@@ -320,7 +327,9 @@ def create_app(
             return mcp_refusal(error)
 
     @mcp.tool()
-    async def cancel_order(ctx: Context, order_id: UUID) -> Annotated[CallToolResult, PlacedOrder]:
+    async def cancel_order(
+        ctx: Context, order_id: UUID,
+    ) -> Annotated[CallToolResult, CommerceToolOutput[PlacedOrder]]:
         """Cancel your order before preparation begins."""
         reject_unknown_arguments(ctx, {"order_id"})
         try:

@@ -49,6 +49,8 @@ See [checkout confirmation](adr/0001-bind-confirmation-to-preview.md) for why th
 4. In React, send “Actually, do kar do.” Check two custards, ₹200 total, Shaniwar Wada, Pune, and a delivery estimate. In Inspector call `place_order` with the earlier confirmation ID and observe `stale_preview`. Verify the cart still has two custards.
 5. Approve the current preview in React. The cart clears and the placed order appears. Use `GET /api/orders` with the same bearer to verify that exactly one order exists. Replay the old Inspector confirmation to verify it remains stale.
 
+The local Edge and Inspector 2.13 rehearsal used fixtures for Supabase Auth and model responses. The server refused the stale checkout on the first run. Inspector could not render the reason because the advertised tool schema described only placements. After the schema included structured refusals, Inspector displayed `stale_preview` and the revised browser approval placed one ₹200 order to Shaniwar Wada, Pune. The profile migration passed ownership checks in embedded PostgreSQL. The full Supabase Auth run remains unverified after Docker stopped while pulling the database image.
+
 ## Run the ten-case experiment
 
 Obtain explicit approval before enabling a live model. Requests may consume credits or incur charges, including under a free tier. Use the provider and deployment configured in `.env`, and keep the server bound to loopback with one worker. The full run has ten model-assisted turns, each with a limit of four model requests. Checkout approvals use server code. The SDK sends no automatic retries, and the server stops sending model requests when the process reaches its 40-request limit.

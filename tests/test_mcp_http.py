@@ -13,6 +13,7 @@ import httpx
 import httpx2
 import pytest
 import uvicorn
+from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -584,12 +585,14 @@ def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
             assert menu_tool.input_schema["required"] == ["restaurant_id"]
             assert menu_tool.input_schema["properties"]["restaurant_id"]["type"] == "string"
             assert menu_tool.output_schema is not None
-            assert menu_tool.output_schema["properties"]["dishes"]["type"] == "array"
+            validator = Draft202012Validator(menu_tool.output_schema)
 
             result = await client.call_tool("get_menu", {"restaurant_id": "R023"})
             assert not result.is_error
             menu = result.structured_content
             assert menu is not None
+            validator.validate(menu)
+            assert not validator.is_valid({**menu, "dishes": "not a dish list"})
             assert menu["restaurant"]["id"] == "R023"
             assert menu["restaurant"]["city"] == "Pune"
             assert "description" not in menu["restaurant"]
