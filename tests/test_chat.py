@@ -4,7 +4,9 @@ import socket
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
+import httpx
 import httpx2
 import pytest
 import uvicorn
@@ -13,6 +15,10 @@ from openai.types.chat import ChatCompletion
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.experiment import APPROVE, DEMO_CUSTARD, PROFILE, run
+from twiggy_genie.mcp_client import connect_mcp
+
+WEB_TOKEN = "eyJ.local-signed-in-customer.test"
+WEB_OWNER = UUID("1f000000-0000-4000-8000-000000000001")
 
 
 class FakeModel:
@@ -81,7 +87,7 @@ class FakeModel:
 
 
 @pytest.fixture
-def local_chat():
+def local_chat(monkeypatch):
     model = FakeModel()
     now = datetime.now(UTC)
     with socket.socket() as listener:
@@ -89,7 +95,19 @@ def local_chat():
         listener.listen()
         base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         chat = ChatController(f"{base_url}/mcp", 40, lambda: (model, "fake"))
-        app = create_app(chat=chat, checkout_clock=lambda: now)
+        def supabase(request):
+            if request.headers["Authorization"] != f"Bearer {WEB_TOKEN}":
+                return httpx.Response(401)
+            if request.url.path == "/auth/v1/user":
+                return httpx.Response(200, json={"id": str(WEB_OWNER)})
+            assert request.url.path == "/rest/v1/customer_profiles"
+            return httpx.Response(200, json=[{**PROFILE, "user_id": str(WEB_OWNER)}])
+
+        monkeypatch.setenv("SUPABASE_URL", "https://test.supabase.co")
+        monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+        app = create_app(
+            chat=chat, checkout_clock=lambda: now, supabase_transport=httpx.MockTransport(supabase)
+        )
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
@@ -129,6 +147,53 @@ def test_experiment_executes_all_cases_and_demo_using_real_mcp_http(local_chat, 
     assert "review_id" not in output.read_text(encoding="utf-8")
     assert "fake-signature" not in output.read_text(encoding="utf-8")
     assert len(model.requests) == 11
+
+
+def test_signed_in_chat_stream_and_mcp_share_the_pune_cart(local_chat):
+    base_url, _, _ = local_chat
+
+    async def exercise():
+        async with (
+            httpx2.AsyncClient(base_url=base_url, trust_env=False) as http,
+            connect_mcp(f"{base_url}/mcp", WEB_TOKEN) as mcp,
+        ):
+            headers = {"Authorization": f"Bearer {WEB_TOKEN}"}
+
+            async def stream(message, review=None):
+                body = {"message": message, "review_id": review and review["review_id"]}
+                async with http.stream("POST", "/api/chat/stream", headers=headers, json=body) as response:
+                    response.raise_for_status()
+                    assert response.headers["Content-Type"].startswith("application/x-ndjson")
+                    lines = [line async for line in response.aiter_lines()]
+                for line in lines:
+                    assert "confirmation_id" not in line
+                    assert WEB_TOKEN not in line
+                    assert "Baker Street" not in line
+                events = [json.loads(line) for line in lines]
+                assert events[0] == {"type": "tool", "tool": {"name": "view_cart", "outcome": "ok"}}
+                assert events[-1]["type"] == "reply"
+                return events[:-1], events[-1]["turn"]
+
+            tools, blocked = await stream("Add peanut chikki from Chaat Point 23")
+            assert any(event["tool"]["outcome"] == "allergen_conflict" for event in tools)
+            assert blocked["cart"]["items"] == []
+            _, added = await stream(DEMO_CUSTARD)
+            assert added["review"]["summary"]["eta_minutes"] > 0
+            assert (await mcp.call_tool("view_cart")).structured_content["subtotal"] == 100
+            old = (await mcp.call_tool("preview_order")).structured_content["confirmation_id"]
+
+            _, revised = await stream("Actually, do kar do.", added["review"])
+            stale = await mcp.call_tool("place_order", {"confirmation_id": old})
+            assert stale.is_error and stale.structured_content["code"] == "stale_preview"
+            assert (await http.get("/api/orders", headers=headers)).json() == []
+
+            _, approved = await stream(APPROVE, revised["review"])
+            orders = (await http.get("/api/orders", headers=headers)).raise_for_status().json()
+            assert [order["order_id"] for order in orders] == [approved["order"]["order_id"]]
+            assert orders[0]["summary"]["destination"] == "Shaniwar Wada, Pune"
+            assert orders[0]["summary"]["total"] == 200
+
+    asyncio.run(exercise())
 
 
 def test_only_exact_approval_of_current_review_can_place_concurrently(local_chat):

@@ -105,6 +105,7 @@ class CheckoutSettings(BaseModel):
 class CheckoutState:
     settings: CheckoutSettings
     revision: int = 0
+    destination_overridden: bool = False
 
 
 class OrderSummary(BaseModel):
@@ -251,9 +252,13 @@ class Commerce:
     ) -> CheckoutSettings:
         with self._lock:
             current = self._current_checkout(customer)
-            settings = current.settings.model_copy(update=edit.model_dump(exclude_unset=True))
-            if settings != current.settings:
-                self._checkout[customer.id] = CheckoutState(settings, current.revision + 1)
+            changes = edit.model_dump(exclude_unset=True)
+            settings = current.settings.model_copy(update=changes)
+            overridden = current.destination_overridden
+            if "destination" in changes:
+                overridden = settings.destination != customer.address
+            if settings != current.settings or overridden != current.destination_overridden:
+                self._checkout[customer.id] = CheckoutState(settings, current.revision + 1, overridden)
             return settings
 
     def preview_order(self, customer: EvaluationCustomer) -> OrderPreview:
@@ -374,9 +379,12 @@ class Commerce:
         return self._carts.get(customer.id) or Cart()
 
     def _current_checkout(self, customer: EvaluationCustomer) -> CheckoutState:
-        return self._checkout.get(customer.id) or CheckoutState(
-            CheckoutSettings(destination=customer.address)
-        )
+        current = self._checkout.get(customer.id)
+        if current is None:
+            return CheckoutState(CheckoutSettings(destination=customer.address))
+        if not current.destination_overridden and current.settings.destination != customer.address:
+            return replace(current, settings=current.settings.model_copy(update={"destination": customer.address}))
+        return current
 
     def _order_summary(
         self, customer: EvaluationCustomer, cart: Cart, settings: CheckoutSettings

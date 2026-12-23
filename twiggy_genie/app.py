@@ -1,5 +1,8 @@
+import asyncio
+import json
+import logging
 from collections.abc import AsyncIterator, Callable, Collection
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from os import environ
 from pathlib import Path
@@ -7,9 +10,11 @@ from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -20,6 +25,13 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.routing import Route
 
+from twiggy_genie.accounts import (
+    BrowserAuthConfig,
+    CustomerProfile,
+    InvalidSession,
+    SupabaseAccounts,
+    SupabaseUnavailable,
+)
 from twiggy_genie.catalog import (
     MaximumEta,
     MaximumPrice,
@@ -30,7 +42,7 @@ from twiggy_genie.catalog import (
     SearchResults,
     load_menus,
 )
-from twiggy_genie.chat import ChatController, ChatRequest, ChatTurn
+from twiggy_genie.chat import ChatController, ChatRequest, ChatTurn, ToolTrace
 from twiggy_genie.commerce import (
     AddQuantity,
     Cart,
@@ -56,6 +68,8 @@ from twiggy_genie.evaluation import (
 )
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
+WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "dist"
+LOG = logging.getLogger(__name__)
 
 
 class PreviewOrderRequest(BaseModel):
@@ -89,17 +103,38 @@ def reject_unknown_arguments(ctx: Context, allowed: Collection[str] = ()) -> Non
         raise ToolError("invalid_arguments: Use only arguments listed in the tool schema.")
 
 
-class EvaluationTokenVerifier:
-    def __init__(self, customers: EvaluationCustomers) -> None:
-        self.customers = customers
+class CustomerAccessToken(AccessToken):
+    customer: EvaluationCustomer = Field(repr=False, exclude=True)
 
-    async def verify_token(self, token: str) -> AccessToken | None:
-        customer = self.customers.authenticate(token)
-        if customer is None:
-            return None
-        return AccessToken(
-            token=token, client_id="twiggy-evaluation", subject=str(customer.id), scopes=[]
-        )
+
+async def chat_events(
+    controller: ChatController, customer: EvaluationCustomer, token: str, body: ChatRequest
+) -> AsyncIterator[str]:
+    events: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    def publish(trace: ToolTrace) -> None:
+        events.put_nowait({"type": "tool", "tool": trace.model_dump(mode="json")})
+
+    async def run() -> None:
+        try:
+            turn = await controller.turn(customer, token, body, on_tool=publish)
+            events.put_nowait({
+                "type": "reply", "turn": turn.model_dump(mode="json", exclude={"tools"}),
+            })
+        except Exception as error:  # noqa: BLE001 - translate failures after stream headers are sent
+            LOG.warning("Chat stream failed (%s)", type(error).__name__)
+            events.put_nowait({"type": "error", "message": "Chat is unavailable. Try again."})
+        finally:
+            events.put_nowait(None)
+
+    task = asyncio.create_task(run())
+    try:
+        while (event := await events.get()) is not None:
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def create_app(
@@ -107,13 +142,30 @@ def create_app(
     chat: ChatController | None = None,
     checkout_clock: Callable[[], datetime] | None = None,
     delivery_clock: Callable[[], float] = monotonic,
+    supabase_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     customers = EvaluationCustomers()
+    accounts: SupabaseAccounts | None = None
     commerce: Commerce
     chat_controller: ChatController
+
+    class TokenVerifier:
+        async def verify_token(self, token: str) -> AccessToken | None:
+            customer = customers.authenticate(token)
+            if customer is None and accounts is not None and token.startswith("eyJ"):
+                try:
+                    customer = await accounts.customer(token)
+                except (InvalidSession, SupabaseUnavailable):
+                    return None
+            if customer is None:
+                return None
+            return CustomerAccessToken(
+                token=token, client_id="twiggy", subject=str(customer.id), scopes=[], customer=customer
+            )
+
     mcp: MCPServer[None] = MCPServer(
         "Twiggy Genie",
-        token_verifier=EvaluationTokenVerifier(customers),
+        token_verifier=TokenVerifier(),
         auth=AuthSettings(issuer_url=AnyHttpUrl("http://localhost"), resource_server_url=None),
     )
 
@@ -132,10 +184,9 @@ def create_app(
 
     def mcp_customer() -> EvaluationCustomer:
         access_token = get_access_token()
-        customer = customers.authenticate(access_token.token) if access_token else None
-        if customer is None:
-            raise ToolError("unauthorized: Supply a valid evaluation bearer token.")
-        return customer
+        if not isinstance(access_token, CustomerAccessToken):
+            raise ToolError("unauthorized: Supply a valid bearer token.")
+        return access_token.customer
 
     @mcp.tool()
     def search_restaurants(
@@ -236,7 +287,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal commerce, chat_controller
+        nonlocal accounts, commerce, chat_controller
         catalog = Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR)))
         menus = await run_in_threadpool(load_menus, catalog)
         commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock)
@@ -244,28 +295,38 @@ def create_app(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
         )
+        accounts = SupabaseAccounts.from_environment(supabase_transport)
         try:
             async with mcp_app.router.lifespan_context(mcp_app):
                 yield
         finally:
             await chat_controller.close()
+            if accounts is not None:
+                await accounts.close()
 
     app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
     app.router.routes.append(Route("/mcp", endpoint=mcp_app))
 
     bearer = HTTPBearer(auto_error=False)
 
-    def http_identity(
+    def unauthorized() -> HTTPException:
+        return HTTPException(
+            status_code=401,
+            detail="Supply a valid bearer token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    async def http_identity(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> tuple[str, EvaluationCustomer]:
         token = credentials.credentials if credentials else ""
         customer = customers.authenticate(token)
+        if customer is None and token and accounts is not None:
+            customer = await accounts.customer(token)
+            if customer is None:
+                raise HTTPException(status_code=409, detail="Save your profile to start ordering.")
         if customer is None:
-            raise HTTPException(
-                status_code=401,
-                detail="Supply a valid evaluation bearer token.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            raise unauthorized()
         return token, customer
 
     def http_customer(
@@ -282,6 +343,70 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         token, customer = identity
         return await chat_controller.turn(customer, token, body)
+
+    @app.post("/api/chat/stream")
+    async def stream_chat(
+        body: ChatRequest,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(http_identity)],
+    ) -> StreamingResponse:
+        token, customer = identity
+        return StreamingResponse(
+            chat_events(chat_controller, customer, token, body),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.exception_handler(InvalidSession)
+    async def invalid_session(_: Request, __: InvalidSession) -> JSONResponse:
+        error = unauthorized()
+        return JSONResponse(
+            status_code=error.status_code, content={"detail": error.detail}, headers=error.headers,
+        )
+
+    @app.exception_handler(SupabaseUnavailable)
+    async def account_unavailable(_: Request, __: SupabaseUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Account service is unavailable."})
+
+    @app.get("/api/auth/config")
+    async def auth_config(response: Response) -> BrowserAuthConfig:
+        response.headers["Cache-Control"] = "no-store"
+        return account_service().config
+
+    def account_service() -> SupabaseAccounts:
+        if accounts is None:
+            raise HTTPException(status_code=503, detail="Web sign-in is not configured.")
+        return accounts
+
+    async def verified_session(
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    ) -> tuple[SupabaseAccounts, UUID, str]:
+        if credentials is None:
+            raise unauthorized()
+        service = account_service()
+        token = credentials.credentials
+        return service, await service.verify(token), token
+
+    @app.get("/api/profile")
+    async def read_profile(
+        response: Response,
+        session: Annotated[tuple[SupabaseAccounts, UUID, str], Depends(verified_session)],
+    ) -> CustomerProfile | None:
+        response.headers["Cache-Control"] = "no-store"
+        service, owner, token = session
+        return await service.profile(owner, token)
+
+    @app.put("/api/profile")
+    async def save_profile(
+        profile: CustomerProfile,
+        response: Response,
+        session: Annotated[tuple[SupabaseAccounts, UUID, str], Depends(verified_session)],
+    ) -> CustomerProfile:
+        response.headers["Cache-Control"] = "no-store"
+        service, owner, token = session
+        saved = await service.profile(owner, token, profile)
+        if saved is None:
+            raise SupabaseUnavailable
+        return saved
 
     @app.exception_handler(CartError)
     async def cart_error(_: Request, error: CartError) -> JSONResponse:
@@ -363,6 +488,16 @@ def create_app(
     async def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:
         response.headers["Cache-Control"] = "no-store"
         return EvaluationToken(token=customers.issue(profile))
+
+    if (WEB_DIR / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=WEB_DIR / "assets"), name="web-assets")
+
+    @app.get("/", include_in_schema=False)
+    async def web() -> FileResponse:
+        path = WEB_DIR / "index.html"
+        if not path.is_file():
+            raise HTTPException(status_code=503, detail="Build the React app in web/ first.")
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
     return app
 

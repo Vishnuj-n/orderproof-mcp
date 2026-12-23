@@ -1,6 +1,8 @@
 import asyncio
 import json
 import re
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from secrets import token_urlsafe
@@ -68,6 +70,11 @@ class ChatReview(BaseModel):
 class ToolTrace(BaseModel):
     name: str
     outcome: str
+
+
+TOOL_OBSERVER: ContextVar[Callable[[ToolTrace], None] | None] = ContextVar(
+    "tool_observer", default=None
+)
 
 
 class ModelUsage(BaseModel):
@@ -147,6 +154,16 @@ class ChatController:
             await self._model[0].close()
 
     async def turn(
+        self, customer: EvaluationCustomer, token: str, request: ChatRequest,
+        *, on_tool: Callable[[ToolTrace], None] | None = None,
+    ) -> ChatTurn:
+        observer = TOOL_OBSERVER.set(on_tool)
+        try:
+            return await self._turn(customer, token, request)
+        finally:
+            TOOL_OBSERVER.reset(observer)
+
+    async def _turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest
     ) -> ChatTurn:
         state = self._conversations.setdefault(customer.id, Conversation())
@@ -156,6 +173,9 @@ class ChatController:
             turn = ChatTurn(cart=cart, tools=trace)
             if APPROVAL.fullmatch(request.message):
                 await self._approve(session, turn, state, request.review_id)
+            elif request.message.casefold() == "review cart":
+                state.pending = None
+                await self._preview(session, turn, state)
             else:
                 state.pending = None
                 await self._interpret(
@@ -437,15 +457,18 @@ class ChatController:
     ) -> dict:
         result = await session.call_tool(name, args or {})
         payload = result.structured_content or {}
+        outcome = "ok"
         if result.is_error:
             first = result.content[0] if result.content else None
             text = first.text if isinstance(first, TextContent) else ""
             code = payload.get("code") or text.partition(":")[0]
-            if not re.fullmatch(r"[a-z_]{1,40}", code):
-                code = "tool_error"
-            trace.append(ToolTrace(name=name, outcome=code))
-            return {"code": code}
-        trace.append(ToolTrace(name=name, outcome="ok"))
+            outcome = code if re.fullmatch(r"[a-z_]{1,40}", code) else "tool_error"
+        tool_trace = ToolTrace(name=name, outcome=outcome)
+        trace.append(tool_trace)
+        if observer := TOOL_OBSERVER.get():
+            observer(tool_trace)
+        if result.is_error:
+            return {"code": outcome}
         # Bound what the provider sees. Validated catalog records omit descriptions.
         if name == "search_restaurants":
             for key in ("restaurants", "alternatives"):

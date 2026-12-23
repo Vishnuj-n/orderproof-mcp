@@ -1,0 +1,86 @@
+import type { SupabaseClient } from '@supabase/supabase-js'
+
+export const destinations = {
+  Bengaluru: 'Cubbon Park, Bengaluru', Mumbai: 'Gateway of India, Mumbai',
+  Delhi: 'India Gate, Delhi', Hyderabad: 'Charminar, Hyderabad',
+  Chennai: 'Marina Beach, Chennai', Pune: 'Shaniwar Wada, Pune',
+} as const
+
+export type Profile = {
+  city: keyof typeof destinations
+  address: string | null
+  coordinates: { lat: number; lng: number } | null
+  diet: 'veg' | 'jain' | 'eggetarian' | 'nonveg'
+  allergens: string[]
+  budget: number
+}
+
+export type CartItem = { dish_id: string; name: string; quantity: number; unit_price: number }
+export type Cart = {
+  items: CartItem[]; subtotal: number; revision: number; passed_checks: string[]
+}
+export type Review = {
+  review_id: string
+  stage: 'preview' | 'additional_approval'
+  expires_at: string
+  summary: { destination: string; eta_minutes: number | null; total: number; cart_revision: number }
+}
+export type Order = { order_id: string; status: string; summary: Review['summary'] }
+export type Trace = { name: string; outcome: string }
+export type Turn = { reply: string; review: Review | null; order: Order | null; cart: Cart; error: string | null }
+type ChatEvent = { type: 'tool'; tool: Trace } | { type: 'reply'; turn: Turn } |
+  { type: 'error'; message: string }
+
+export async function api(client: SupabaseClient, path: string, options: RequestInit = {}) {
+  const { data, error } = await client.auth.getSession()
+  if (error || !data.session) throw new Error('Sign in to continue.')
+  const headers = new Headers(options.headers)
+  headers.set('Authorization', `Bearer ${data.session.access_token}`)
+  if (options.body) headers.set('Content-Type', 'application/json')
+  const response = await fetch(path, { ...options, headers, cache: 'no-store' })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    const detail = body?.detail
+    throw new Error(typeof detail === 'string' ? detail : detail?.message ?? 'Request failed. Try again.')
+  }
+  return response
+}
+
+export async function chatStream(
+  client: SupabaseClient, message: string, reviewId: string | null, signal: AbortSignal,
+  onTool: (trace: Trace) => void,
+): Promise<Turn> {
+  const response = await api(client, '/api/chat/stream', {
+    method: 'POST', signal, body: JSON.stringify({ message, review_id: reviewId }),
+  })
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader()
+  if (!reader) throw new Error('Chat stream unavailable. Try again.')
+  let buffer = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += value
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        const event: ChatEvent = JSON.parse(line)
+        if (event.type === 'tool') onTool(event.tool)
+        if (event.type === 'error') throw new Error(event.message)
+        if (event.type === 'reply') return event.turn
+      }
+    }
+    throw new Error('Chat connection ended. Refresh the cart before retrying.')
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+}
+
+export function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : 'Something went wrong. Try again.'
+}
+
+export const money = new Intl.NumberFormat('en-IN', {
+  style: 'currency', currency: 'INR', maximumFractionDigits: 0,
+}).format

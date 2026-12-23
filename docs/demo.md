@@ -41,6 +41,14 @@ If the first ID is inaccessible from the chat session, create a one-item preview
 
 See [checkout confirmation](adr/0001-bind-confirmation-to-preview.md) for why the original preview must fail after the quantity edit.
 
+## React and MCP Inspector
+
+1. Follow the [React setup](../README.md#react-sign-in-and-delivery-profiles). Sign in with a fresh account and save Pune, vegetarian, peanut, and a ₹250 default budget. Leave the address blank to use Shaniwar Wada and its built-in delivery coordinates.
+2. With live model requests enabled only after approval, ask Genie for Peanut Chikki (D0558) from Chaat Point 23. Check that chat reports the listed allergen conflict and leaves the cart empty. Ask for Fruit Custard Special (D0562) and verify one item in the cart.
+3. Open Inspector with `npx @modelcontextprotocol/inspector`. Select Streamable HTTP and connect to `http://127.0.0.1:8000/mcp` using the signed-in page's **Copy MCP token** value as the bearer. Keep the Inspector authorization field and raw checkout responses off the projection. Call `view_cart` to verify the one-item cart, then call `preview_order` and retain its confirmation ID inside Inspector.
+4. In React, send “Actually, do kar do.” Check two custards, ₹200 total, Shaniwar Wada, Pune, and a delivery estimate. In Inspector call `place_order` with the earlier confirmation ID and observe `stale_preview`. Verify the cart still has two custards.
+5. Approve the current preview in React. The cart clears and the placed order appears. Use `GET /api/orders` with the same bearer to verify that exactly one order exists. Replay the old Inspector confirmation to verify it remains stale.
+
 ## Run the ten-case experiment
 
 Obtain explicit approval before enabling a live model. Requests may consume credits or incur charges, including under a free tier. Use the provider and deployment configured in `.env`, and keep the server bound to loopback with one worker. The full run has ten model-assisted turns, each with a limit of four model requests. Checkout approvals use server code. The SDK sends no automatic retries, and the server stops sending model requests when the process reaches its 40-request limit.
