@@ -1,8 +1,9 @@
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
 from threading import Lock
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -158,6 +159,12 @@ class Placement(BaseModel):
     result: PlacedOrder | AdditionalApprovalRequired = Field(discriminator="kind")
 
 
+@dataclass(frozen=True)
+class Delivery:
+    order: PlacedOrder
+    started_at: float
+
+
 @dataclass
 class Confirmation:
     owner_id: UUID
@@ -175,14 +182,19 @@ class CartError(Exception):
 
 class Commerce:
     def __init__(
-        self, menus: dict[str, Menu], *, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+        self,
+        menus: dict[str, Menu],
+        *,
+        clock: Callable[[], datetime] | None = None,
+        delivery_clock: Callable[[], float] = monotonic,
     ) -> None:
         self._menus = menus
-        self._clock = clock
+        self._clock = clock if clock is not None else lambda: datetime.now(UTC)
+        self._delivery_clock = delivery_clock
         self._carts: dict[UUID, Cart] = {}
         self._checkout: dict[UUID, CheckoutState] = {}
         self._confirmations: dict[str, Confirmation] = {}
-        self._orders: dict[UUID, dict[UUID, PlacedOrder]] = {}
+        self._orders: dict[UUID, dict[UUID, Delivery]] = {}
         self._lock = Lock()
 
     def get_menu(self, restaurant_id: str, query: str | None = None) -> Menu:
@@ -307,49 +319,52 @@ class Commerce:
                 return Placement(result=challenge)
 
             order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
-            self._orders.setdefault(customer.id, {})[order.order_id] = order
+            self._orders.setdefault(customer.id, {})[order.order_id] = Delivery(
+                order, self._delivery_clock()
+            )
             self._carts[customer.id] = Cart(revision=cart.revision + 1)
             confirmation.state = "used"
             return Placement(result=order)
 
     def list_orders(self, customer: EvaluationCustomer) -> list[PlacedOrder]:
         with self._lock:
-            now = self._clock()
+            now = self._delivery_clock()
             return [
-                self._delivery_status(order, now)
-                for order in self._orders.get(customer.id, {}).values()
+                self._order_at(delivery, now)
+                for delivery in self._orders.get(customer.id, {}).values()
             ]
 
     def track_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
         with self._lock:
-            order = self._owned_order(customer, order_id)
-            return self._delivery_status(order, self._clock())
+            delivery = self._owned_delivery(customer, order_id)
+            return self._order_at(delivery, self._delivery_clock())
 
     def cancel_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
         with self._lock:
-            order = self._owned_order(customer, order_id)
-            if order.status == "CANCELLED":
-                return order
-            current = self._delivery_status(order, self._clock())
+            delivery = self._owned_delivery(customer, order_id)
+            current = self._order_at(delivery, self._delivery_clock())
+            if current.status == "CANCELLED":
+                return current
             if current.status not in ("PLACED", "ACCEPTED"):
                 raise CartError(
                     "cancellation_unavailable", "Cancellation closes when preparation begins."
                 )
-            cancelled = order.model_copy(update={"status": "CANCELLED"})
-            self._orders[customer.id][order_id] = cancelled
+            cancelled = current.model_copy(update={"status": "CANCELLED"})
+            self._orders[customer.id][order_id] = replace(delivery, order=cancelled)
             return cancelled
 
-    def _owned_order(self, customer: EvaluationCustomer, order_id: UUID) -> PlacedOrder:
-        order = self._orders.get(customer.id, {}).get(order_id)
-        if order is None:
+    def _owned_delivery(self, customer: EvaluationCustomer, order_id: UUID) -> Delivery:
+        delivery = self._orders.get(customer.id, {}).get(order_id)
+        if delivery is None:
             raise CartError("unknown_order", "Order not found.")
-        return order
+        return delivery
 
     @staticmethod
-    def _delivery_status(order: PlacedOrder, now: datetime) -> PlacedOrder:
+    def _order_at(delivery: Delivery, now: float) -> PlacedOrder:
+        order = delivery.order
         if order.status == "CANCELLED":
             return order
-        elapsed = (now - order.placed_at).total_seconds()
+        elapsed = now - delivery.started_at
         for seconds, status in DELIVERY_STAGES:
             if elapsed >= seconds:
                 return order.model_copy(update={"status": status})

@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from os import environ
 from pathlib import Path
+from time import monotonic
 from typing import Annotated
 from uuid import UUID
 
@@ -102,7 +103,10 @@ class EvaluationTokenVerifier:
 
 
 def create_app(
-    *, chat: ChatController | None = None, checkout_clock: Callable[[], datetime] | None = None
+    *,
+    chat: ChatController | None = None,
+    checkout_clock: Callable[[], datetime] | None = None,
+    delivery_clock: Callable[[], float] = monotonic,
 ) -> FastAPI:
     customers = EvaluationCustomers()
     commerce: Commerce
@@ -235,9 +239,7 @@ def create_app(
         nonlocal commerce, chat_controller
         catalog = Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR)))
         menus = await run_in_threadpool(load_menus, catalog)
-        commerce = (
-            Commerce(menus) if checkout_clock is None else Commerce(menus, clock=checkout_clock)
-        )
+        commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock)
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),

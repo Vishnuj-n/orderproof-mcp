@@ -25,10 +25,18 @@ def order_clock() -> list[datetime]:
 
 
 @pytest.fixture(scope="module")
-def base_url(order_clock: list[datetime]) -> Iterator[str]:
+def checkout_clock() -> list[datetime]:
+    return [datetime(2026, 12, 22, tzinfo=UTC)]
+
+
+@pytest.fixture(scope="module")
+def base_url(order_clock: list[datetime], checkout_clock: list[datetime]) -> Iterator[str]:
     from twiggy_genie.app import create_app
 
-    app = create_app(checkout_clock=lambda: order_clock[0])
+    app = create_app(
+        checkout_clock=lambda: checkout_clock[0],
+        delivery_clock=lambda: order_clock[0].timestamp(),
+    )
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -117,9 +125,10 @@ def test_tracking_shows_each_delivery_status(base_url: str, order_clock: list[da
 
 
 def test_cancellation_stops_delivery_only_before_preparation(
-    base_url: str, order_clock: list[datetime]
+    base_url: str, order_clock: list[datetime], checkout_clock: list[datetime]
 ) -> None:
     started_at = order_clock[0]
+    placed_at = checkout_clock[0]
 
     async def cancel() -> None:
         async with mcp_client(base_url, token) as client:
@@ -130,6 +139,7 @@ def test_cancellation_stops_delivery_only_before_preparation(
             assert cancelled.structured_content == cancelled_order
 
             order_clock[0] = started_at + timedelta(seconds=60)
+            checkout_clock[0] -= timedelta(minutes=1)
             blocked = http.post(f"/api/orders/{late_id}/cancel")
             assert blocked.status_code == 422
             assert blocked.json()["detail"]["code"] == "cancellation_unavailable"
@@ -152,7 +162,10 @@ def test_cancellation_stops_delivery_only_before_preparation(
         early_order = place_custard_order(http)
         late_order = place_custard_order(http)
         early_id, late_id = early_order["order_id"], late_order["order_id"]
-        asyncio.run(cancel())
+        try:
+            asyncio.run(cancel())
+        finally:
+            checkout_clock[0] = placed_at
 
 
 def test_foreign_orders_look_missing_to_a_second_customer(base_url: str) -> None:
