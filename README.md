@@ -89,6 +89,14 @@ An order above ₹2,000 returns `result.kind` set to `additional_approval_requir
 
 Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limit` in whole rupees. Send `{"order_limit":null}` to clear the explicit cap. The default budget still applies.
 
+## Chat and the first experiment
+
+`POST /api/chat` uses the same bearer and cart as MCP Inspector. Send `{"message":"Fruit Custard Special from R023 cart mein daal do."}`. A successful edit returns the server-owned cart and a `review` with the order summary, destination, ETA, and a chat review ID. Display that summary and send its `review_id` with the customer's exact approval, such as `Haan, ab order kar do.` If the customer requests an edit, show the new review and ask again. A high-value order returns a second review that needs a separate approval.
+
+The response includes the current cart, any created order, and the tool names and outcomes for that turn. Chat review IDs identify the display the customer approved. The server retains the MCP confirmation IDs and never includes them in chat responses or model input. Use Inspector's own preview when testing a stale confirmation.
+
+Model requests are disabled by default. Follow the [ten-case experiment and rehearsal instructions](docs/demo.md#run-the-ten-case-experiment) after obtaining explicit approval for live model usage.
+
 ## Verify
 
 ```powershell

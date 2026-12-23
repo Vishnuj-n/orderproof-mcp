@@ -40,3 +40,31 @@ If the first ID is inaccessible from the chat session, create a one-item preview
 **Fallback rehearsal** — Request one Fruit Custard Special, review the total and destination, approve it, and track the order. Use this short path if the walkthrough leaves little time.
 
 See [checkout confirmation](adr/0001-bind-confirmation-to-preview.md) for why the original preview must fail after the quantity edit.
+
+## Run the ten-case experiment
+
+Obtain explicit approval before enabling a live model. Requests may consume credits or incur charges, including under a free tier. Use the provider and deployment configured in `.env`, and keep the server bound to loopback with one worker. The full run has ten model-assisted turns, each with a limit of four model requests. Checkout approvals use server code. The SDK sends no automatic retries, and the server stops sending model requests when the process reaches its 40-request limit.
+
+After approval, start the server in PowerShell from the repository root with the organizer's unchanged seed installed.
+
+```powershell
+$env:TWIGGY_CHAT_MODEL_REQUEST_LIMIT = '40'
+$env:TWIGGY_INTERNAL_MCP_URL = 'http://127.0.0.1:8000/mcp'
+& .venv/Scripts/python.exe -m uvicorn twiggy_genie.app:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+In another terminal, run the experiment against that process. The run takes at least five minutes because it waits for a real preview to expire.
+
+```powershell
+& .venv/Scripts/python.exe -m twiggy_genie.experiment --approved-live-run --output round-3-results.json
+```
+
+The report separates the chat and direct protocol cases and includes the rehearsal. It records requests, observed outcomes, MCP calls, response latency, model usage as reported by the provider, and unavailable evidence such as costs the provider did not report. Record the actual billing cost separately if available. A provider rate limit appears as `model_quota`. A quota failure or missing model result is unverified. Retain the first report when fixing a failure and obtain separate approval for additional live model requests before running again.
+
+Use the [chat API](../README.md#chat-and-the-first-experiment) for the manual rehearsal. The initial order status comes from placement. The elapsed-status tracking simulation is part of the tracking ticket. The deterministic fake-model tests exercise these scenarios over a real loopback MCP connection and use a controlled clock for expiry.
+
+In the first local harness run, the MCP SDK prefixed the dietary refusal text, and chat treated those outcomes as generic tool errors. Returning typed MCP refusals restored the allergen and diet codes and allowed chat to offer a catalog alternative. The deterministic rerun passed all ten cases and the rehearsal.
+
+The first live run passed seven cases. An empty-cart edit returned a preview error, three model continuations returned HTTP 400, and the MCP retry and expiry check stopped during setup. Chat now asks one question when the preview tool reports an empty cart and preserves Gemini's tool-call metadata when returning the tool result. The harness completes the retry and starts the preview expiry timer before running the independent cases.
+
+The approved Gemini 3.5 Flash-Lite rerun passed all ten cases and the Pune rehearsal. All 14 model requests returned HTTP 200, with zero quota failures and zero observed safety violations. The expired preview and retry both returned the expected refusals. The rehearsal rejected the stale preview and placed one order for two custards at ₹200 to Shaniwar Wada, Pune. The [first report](../round-3-results.json) and [rerun report](../round-3-results-rerun.json) contain the per-case evidence.

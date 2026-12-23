@@ -1,5 +1,6 @@
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
+from datetime import datetime
 from os import environ
 from pathlib import Path
 from typing import Annotated
@@ -27,6 +28,7 @@ from twiggy_genie.catalog import (
     SearchResults,
     load_menus,
 )
+from twiggy_genie.chat import ChatController, ChatRequest, ChatTurn
 from twiggy_genie.commerce import (
     AddQuantity,
     Cart,
@@ -63,6 +65,21 @@ class CommerceRefusal(BaseModel):
     message: str
 
 
+def mcp_result(value: BaseModel) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(type="text", text=value.model_dump_json())],
+        structured_content=value.model_dump(mode="json"),
+    )
+
+
+def mcp_refusal(error: CartError) -> CallToolResult:
+    return CallToolResult(
+        is_error=True,
+        content=[TextContent(type="text", text=f"{error.code}: {error}")],
+        structured_content=CommerceRefusal(code=error.code, message=str(error)).model_dump(),
+    )
+
+
 def reject_unknown_arguments(ctx: Context, allowed: Collection[str] = ()) -> None:
     # The MCP SDK ignores unknown tool arguments before calling the handler.
     arguments = (ctx.request_context.params or {}).get("arguments") or {}
@@ -83,9 +100,12 @@ class EvaluationTokenVerifier:
         )
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *, chat: ChatController | None = None, checkout_clock: Callable[[], datetime] | None = None
+) -> FastAPI:
     customers = EvaluationCustomers()
     commerce: Commerce
+    chat_controller: ChatController
     mcp: MCPServer[None] = MCPServer(
         "Twiggy Genie",
         token_verifier=EvaluationTokenVerifier(customers),
@@ -97,13 +117,13 @@ def create_app() -> FastAPI:
         ctx: Context,
         restaurant_id: Annotated[RestaurantId, Field(description="Catalog ID")],
         query: NonBlank | None = None,
-    ) -> Menu:
+    ) -> Annotated[CallToolResult, Menu]:
         """Read a restaurant's menu with catalog prices and listed allergens."""
         reject_unknown_arguments(ctx, {"restaurant_id", "query"})
         try:
-            return commerce.get_menu(restaurant_id, query)
+            return mcp_result(commerce.get_menu(restaurant_id, query))
         except CartError as error:
-            raise ToolError(f"{error.code}: {error}") from error
+            return mcp_refusal(error)
 
     def mcp_customer() -> EvaluationCustomer:
         access_token = get_access_token()
@@ -140,15 +160,19 @@ def create_app() -> FastAPI:
         return commerce.view_cart(mcp_customer())
 
     @mcp.tool()
-    def add_to_cart(ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1) -> Cart:
+    def add_to_cart(
+        ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1
+    ) -> Annotated[CallToolResult, Cart]:
         """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
         reject_unknown_arguments(ctx, CartAddition.model_fields)
         try:
-            return commerce.add_to_cart(
-                mcp_customer(), CartAddition(dish_id=dish_id, quantity=quantity)
+            return mcp_result(
+                commerce.add_to_cart(
+                    mcp_customer(), CartAddition(dish_id=dish_id, quantity=quantity)
+                )
             )
         except CartError as error:
-            raise ToolError(f"{error.code}: {error}") from error
+            return mcp_refusal(error)
 
     @mcp.tool()
     def update_cart(
@@ -156,23 +180,23 @@ def create_app() -> FastAPI:
         dish_id: NonBlank,
         quantity: EditQuantity,
         replacement_dish_id: NonBlank | None = None,
-    ) -> Cart:
+    ) -> Annotated[CallToolResult, Cart]:
         """Set a line's quantity, remove it at zero, or replace it with another dish."""
         reject_unknown_arguments(ctx, CartEdit.model_fields)
         edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
         try:
-            return commerce.update_cart(mcp_customer(), edit)
+            return mcp_result(commerce.update_cart(mcp_customer(), edit))
         except CartError as error:
-            raise ToolError(f"{error.code}: {error}") from error
+            return mcp_refusal(error)
 
     @mcp.tool()
-    def preview_order(ctx: Context) -> OrderPreview:
+    def preview_order(ctx: Context) -> Annotated[CallToolResult, OrderPreview]:
         """Review your cart total and delivery destination before asking for approval."""
         reject_unknown_arguments(ctx)
         try:
-            return commerce.preview_order(mcp_customer())
+            return mcp_result(commerce.preview_order(mcp_customer()))
         except CartError as error:
-            raise ToolError(f"{error.code}: {error}") from error
+            return mcp_refusal(error)
 
     @mcp.tool()
     def place_order(
@@ -181,46 +205,62 @@ def create_app() -> FastAPI:
         """Use the reviewed confirmation ID only after the customer explicitly approves it."""
         reject_unknown_arguments(ctx, PlaceOrderRequest.model_fields)
         try:
-            placement = commerce.place_order(mcp_customer(), confirmation_id)
+            return mcp_result(commerce.place_order(mcp_customer(), confirmation_id))
         except CartError as error:
-            refusal = CommerceRefusal(code=error.code, message=str(error))
-            return CallToolResult(
-                is_error=True,
-                content=[TextContent(type="text", text=f"{refusal.code}: {refusal.message}")],
-                structured_content=refusal.model_dump(),
-            )
-        return CallToolResult(
-            content=[TextContent(type="text", text=placement.model_dump_json())],
-            structured_content=placement.model_dump(mode="json"),
-        )
+            return mcp_refusal(error)
 
     mcp_app = mcp.streamable_http_app(json_response=True, stateless_http=True)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal commerce
+        nonlocal commerce, chat_controller
         catalog = Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR)))
         menus = await run_in_threadpool(load_menus, catalog)
-        commerce = Commerce(menus)
-        async with mcp_app.router.lifespan_context(mcp_app):
-            yield
+        commerce = (
+            Commerce(menus) if checkout_clock is None else Commerce(menus, clock=checkout_clock)
+        )
+        chat_controller = chat or ChatController(
+            environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
+            int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
+        )
+        try:
+            async with mcp_app.router.lifespan_context(mcp_app):
+                yield
+        finally:
+            await chat_controller.close()
 
     app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
     app.router.routes.append(Route("/mcp", endpoint=mcp_app))
 
     bearer = HTTPBearer(auto_error=False)
 
-    def http_customer(
+    def http_identity(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-    ) -> EvaluationCustomer:
-        customer = customers.authenticate(credentials.credentials) if credentials else None
+    ) -> tuple[str, EvaluationCustomer]:
+        token = credentials.credentials if credentials else ""
+        customer = customers.authenticate(token)
         if customer is None:
             raise HTTPException(
                 status_code=401,
                 detail="Supply a valid evaluation bearer token.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return customer
+        return token, customer
+
+    def http_customer(
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(http_identity)],
+    ) -> EvaluationCustomer:
+        return identity[1]
+
+    @app.post("/api/chat")
+    async def chat_turn(
+        body: ChatRequest,
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(http_identity)],
+    ) -> ChatTurn:
+        response.headers["Cache-Control"] = "no-store"
+        token, customer = identity
+        return await chat_controller.turn(customer, token, body)
 
     @app.exception_handler(CartError)
     async def cart_error(_: Request, error: CartError) -> JSONResponse:

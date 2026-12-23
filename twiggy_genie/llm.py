@@ -34,4 +34,4 @@ def create_model_client(env_file: Path = DEFAULT_ENV_FILE) -> tuple[AsyncOpenAI,
     else:
         raise ValueError("Set LLM_PROVIDER to gemini or azure.")
 
-    return AsyncOpenAI(api_key=api_key, base_url=base_url), model
+    return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=20), model
