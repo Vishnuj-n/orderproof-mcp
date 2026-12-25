@@ -93,7 +93,7 @@ def place_custard_order(http: httpx.Client) -> dict[str, Any]:
 @asynccontextmanager
 async def mcp_client(base_url: str, token: str, **headers: str) -> AsyncIterator[ClientSession]:
     async with (
-        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}", **headers}, trust_env=False) as http,
+        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}", **headers}) as http,
         streamable_http_client(f"{base_url}/mcp", http_client=http) as streams,
         ClientSession(*streams, read_timeout_seconds=5) as client,
     ):
@@ -102,7 +102,7 @@ async def mcp_client(base_url: str, token: str, **headers: str) -> AsyncIterator
 
 
 def test_public_mcp_hostname_accepts_real_client_initialization_and_menu_read(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
 
     async def verify_public_transport() -> None:
@@ -127,7 +127,7 @@ def test_public_mcp_hostname_accepts_real_client_initialization_and_menu_read(ba
 
 
 def test_public_mcp_keeps_exact_host_origin_and_bearer_checks(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
         headers = {
             "Host": AZURE_APP_HOST,
@@ -170,7 +170,7 @@ def test_mcp_rejects_wildcard_public_configuration(monkeypatch: pytest.MonkeyPat
 
 
 def test_eval_issues_fresh_credentials_for_identical_profiles(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as client:
+    with httpx.Client(base_url=base_url) as client:
         assert issue_token(client) != issue_token(client)
 
 
@@ -180,7 +180,7 @@ def test_budget_approval_applies_to_one_order_and_preserves_order_limit(base_url
             result = await client.call_tool("add_to_cart", {"dish_id": "D0562", "quantity": quantity})
             return result.structured_content
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http, budget=150)
         http.headers["Authorization"] = f"Bearer {token}"
         assert asyncio.run(add(2))["code"] == "budget_exceeded"
@@ -276,7 +276,7 @@ def test_tracking_shows_each_delivery_status(base_url: str, order_clock: list[da
                 )
                 assert http.get("/api/orders").raise_for_status().json() == [tracked]
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
         http.headers["Authorization"] = f"Bearer {token}"
         order = place_custard_order(http)
@@ -315,7 +315,7 @@ def test_cancellation_stops_delivery_only_before_preparation(
                 {**late_order, "status": "DELIVERED"},
             ]
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
         http.headers["Authorization"] = f"Bearer {token}"
         early_order = place_custard_order(http)
@@ -336,7 +336,7 @@ def test_foreign_orders_look_missing_to_a_second_customer(base_url: str) -> None
                 assert foreign.is_error and missing.is_error
                 assert foreign.structured_content == missing.structured_content == refusal
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         owner_token = issue_token(http)
         other_token = issue_token(http)
         http.headers["Authorization"] = f"Bearer {owner_token}"
@@ -361,7 +361,7 @@ def test_foreign_orders_look_missing_to_a_second_customer(base_url: str) -> None
 
 
 def test_checkout_creates_only_the_order_that_was_previewed(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         http.headers["Authorization"] = f"Bearer {issue_token(http)}"
         http.post("/api/cart/items", json={"dish_id": "D0562", "quantity": 2}).raise_for_status()
         preview = http.post("/api/orders/preview").raise_for_status().json()
@@ -417,7 +417,7 @@ def test_checkout_rejects_missing_foreign_and_stale_confirmations(base_url: str)
             assert http.get("/api/orders").raise_for_status().json() == [order]
             assert http.get("/api/orders", headers=other).raise_for_status().json() == []
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         owner_token = issue_token(http)
         other = {"Authorization": f"Bearer {issue_token(http)}"}
         http.headers["Authorization"] = f"Bearer {owner_token}"
@@ -426,7 +426,7 @@ def test_checkout_rejects_missing_foreign_and_stale_confirmations(base_url: str)
 
 
 def test_checkout_requires_a_new_preview_when_destination_changes(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         http.headers["Authorization"] = f"Bearer {issue_token(http)}"
         cart = http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status().json()
         preview = http.post("/api/orders/preview").raise_for_status().json()
@@ -452,7 +452,7 @@ def test_checkout_requires_a_new_preview_when_destination_changes(base_url: str)
 
 @pytest.mark.parametrize("distinct_previews", [False, True])
 def test_concurrent_checkout_creates_one_order(base_url: str, distinct_previews: bool) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         headers = {"Authorization": f"Bearer {issue_token(http)}"}
         http.headers.update(headers)
         http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status()
@@ -466,7 +466,7 @@ def test_concurrent_checkout_creates_one_order(base_url: str, distinct_previews:
 
         def place(confirmation_id: str) -> httpx.Response:
             starting_line.wait()
-            with httpx.Client(trust_env=False) as client:
+            with httpx.Client() as client:
                 return client.post(
                     f"{base_url}/api/orders",
                     headers=headers,
@@ -492,7 +492,7 @@ def test_checkout_high_value_boundary_and_explicit_limit(base_url: str, quantity
             assert isinstance(result, dict)
             return result
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http, budget=3000)
         http.headers["Authorization"] = f"Bearer {token}"
         http.post(
@@ -545,7 +545,7 @@ def test_mcp_requires_a_valid_bearer(base_url: str, authorization: str | None) -
     if authorization is not None:
         headers["Authorization"] = authorization
 
-    with httpx.Client(trust_env=False) as client:
+    with httpx.Client() as client:
         response = client.post(f"{base_url}/mcp", headers=headers, json={})
 
     assert response.status_code == 401
@@ -556,7 +556,7 @@ def test_mcp_requires_a_valid_bearer(base_url: str, authorization: str | None) -
 def test_commerce_rejects_dietary_conflicts_without_changing_cart(
     base_url: str, allergen: str
 ) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         http.headers["Authorization"] = f"Bearer {issue_token(http, allergens=[allergen])}"
         empty_cart = http.get("/api/cart").raise_for_status().json()
 
@@ -585,7 +585,7 @@ def test_commerce_rejects_dietary_conflicts_without_changing_cart(
 def test_direct_mcp_enforces_profile_restrictions(
     base_url: str, diet: str, allergens: list[str], blocked_dish: str, allowed_dish: str, code: str
 ) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http, diet=diet, allergens=allergens)
 
     async def check_client() -> None:
@@ -680,7 +680,7 @@ def test_mcp_edits_only_the_callers_cart_and_shares_it_with_commerce(base_url: s
             assert removed == {**initial.structured_content, "revision": 3}
             assert (await owner.call_tool("view_cart")).structured_content == removed
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         owner_token = issue_token(http)
         other_token = issue_token(http)
         owner_headers = {"Authorization": f"Bearer {owner_token}"}
@@ -688,7 +688,7 @@ def test_mcp_edits_only_the_callers_cart_and_shares_it_with_commerce(base_url: s
 
 
 def test_cart_refuses_over_budget_edits_and_failed_swaps_atomically(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         http.headers["Authorization"] = f"Bearer {issue_token(http, budget=200)}"
         cart = http.post("/api/cart/items", json={"dish_id": "D0562", "quantity": 2})
         original = cart.raise_for_status().json()
@@ -735,7 +735,7 @@ def test_cart_refuses_over_budget_edits_and_failed_swaps_atomically(base_url: st
 
 
 def test_cart_requires_bearer_and_refuses_closed_restaurants(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         for method, path in (
             ("GET", "/api/cart"),
             ("POST", "/api/cart/items"),
@@ -770,7 +770,7 @@ def test_cart_rejects_unknown_write_arguments_on_both_interfaces(base_url: str) 
                 assert "invalid_arguments" in result.model_dump_json()
                 assert http.get("/api/cart").raise_for_status().json() == cart
 
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
         http.headers["Authorization"] = f"Bearer {token}"
         cart = http.post("/api/cart/items", json={"dish_id": "D0562"}).raise_for_status().json()
@@ -778,7 +778,7 @@ def test_cart_rejects_unknown_write_arguments_on_both_interfaces(base_url: str) 
 
 
 def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
 
     async def read_menu() -> None:
@@ -817,7 +817,7 @@ def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
                 "D0569": 100,
             }
             with httpx.Client(
-                base_url=base_url, headers={"Authorization": f"Bearer {token}"}, trust_env=False
+                base_url=base_url, headers={"Authorization": f"Bearer {token}"}
             ) as http:
                 response = http.get(
                     "/api/restaurants/R023/menu", params={"query": "gulab jamun combo"}
@@ -828,7 +828,7 @@ def test_mcp_client_discovers_typed_pune_menu(base_url: str) -> None:
 
 
 def test_pune_biryani_search_offers_local_alternatives_without_substituting(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http)
         http.headers["Authorization"] = f"Bearer {token}"
         arguments = {"query": "paneer biryani", "cuisine": "Biryani", "max_price": 250}
@@ -863,7 +863,7 @@ def test_pune_biryani_search_offers_local_alternatives_without_substituting(base
 
 
 def test_dish_search_cannot_complete_dish_name_with_restaurant_words(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(http, city="Hyderabad")
         http.headers["Authorization"] = f"Bearer {token}"
         result = http.get("/api/restaurants", params={"query": "paneer biryani"})
@@ -875,7 +875,7 @@ def test_dish_search_cannot_complete_dish_name_with_restaurant_words(base_url: s
 
 
 def test_search_applies_price_rating_diet_and_eta_to_the_same_dish(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         token = issue_token(
             http, address="Customer address, Pune", coordinates={"lat": 18.52841, "lng": 73.93006}
         )
@@ -933,7 +933,7 @@ def test_search_applies_price_rating_diet_and_eta_to_the_same_dish(base_url: str
 def test_catalog_serves_the_original_restaurant_and_dish_ids_across_six_cities(
     base_url: str,
 ) -> None:
-    with httpx.Client(base_url=base_url, trust_env=False) as http:
+    with httpx.Client(base_url=base_url) as http:
         http.headers["Authorization"] = f"Bearer {issue_token(http)}"
         cities = set()
         dish_ids = set()
