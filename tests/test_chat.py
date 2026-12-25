@@ -273,7 +273,7 @@ def test_only_exact_approval_of_current_review_can_place_concurrently(local_chat
 
             first = (await chat("Add Fruit Custard Special D0562"))["review"]
             denied = await chat("Place without approval", first)
-            assert denied["error"] == "model_invalid_tool"
+            assert denied["error"] == "model_unknown_tool"
             assert denied["order"] is None
             current = (await chat("View the preview"))["review"]
             assert (await chat(APPROVE, first))["error"] == "review_required"
@@ -483,3 +483,288 @@ def test_milder_swap_is_proposed_then_applied_through_mcp(local_chat):
 
     asyncio.run(exercise())
     assert not model.requests
+
+
+def _completion_with_calls(tool_calls):
+    return ChatCompletion.model_validate(
+        {
+            "id": "fake",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "fake",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": None, "tool_calls": tool_calls},
+                }
+            ],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+        }
+    )
+
+
+class ScriptedModel:
+    def __init__(self, responses):
+        self.chat = self
+        self.completions = self
+        self._responses = list(responses)
+        self.requests = []
+
+    async def close(self):
+        pass
+
+    async def create(self, *, messages, tools, **kwargs):
+        self.requests.append(messages)
+        return self._responses.pop(0)
+
+
+def _run_scripted_turn(responses, message, *, request_limit=10, profile=None):
+    model = ScriptedModel(responses)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        chat = ChatController(f"{base_url}/mcp", request_limit, lambda: (model, "fake"))
+        app = create_app(chat=chat)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+
+            async def exercise():
+                async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+                    token = (
+                        (await http.post("/api/eval/token", json=profile or PROFILE))
+                        .raise_for_status()
+                        .json()["token"]
+                    )
+                    http.headers["Authorization"] = f"Bearer {token}"
+                    response = await http.post("/api/chat", json={"message": message})
+                    return response.raise_for_status().json()
+
+            return asyncio.run(exercise()), model
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+
+def test_invalid_tool_error_categories():
+    multiple, _ = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "preview_order", "arguments": "{}"},
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "preview_order", "arguments": "{}"},
+                    },
+                ]
+            )
+        ],
+        "View the preview",
+    )
+    assert multiple["error"] == "model_multiple_tool_calls"
+
+    unexpected_type, _ = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_1",
+                        "type": "custom",
+                        "custom": {"name": "preview_order", "input": "{}"},
+                    }
+                ]
+            )
+        ],
+        "View the preview",
+    )
+    assert unexpected_type["error"] == "model_unexpected_tool_type"
+
+    unknown_tool, _ = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "hallucinated_tool", "arguments": "{}"},
+                    }
+                ]
+            )
+        ],
+        "View the preview",
+    )
+    assert unknown_tool["error"] == "model_unknown_tool"
+
+    duplicate, _ = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_menu", "arguments": json.dumps({"restaurant_id": "R023"})},
+                    }
+                ]
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "get_menu", "arguments": json.dumps({"restaurant_id": "R023"})},
+                    }
+                ]
+            ),
+        ],
+        "Show the menu for R023",
+    )
+    assert duplicate["error"] == "model_duplicate_tool_call"
+
+
+def test_bounded_tool_arg_repair_succeeds_once():
+    turn, model = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_bad",
+                        "type": "function",
+                        "function": {
+                            "name": "add_to_cart",
+                            "arguments": json.dumps({"restaurant_id": "BAD", "dish_id": "D0562"}),
+                        },
+                    }
+                ]
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_ok",
+                        "type": "function",
+                        "function": {
+                            "name": "add_to_cart",
+                            "arguments": json.dumps(
+                                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}
+                            ),
+                        },
+                    }
+                ]
+            ),
+        ],
+        "Add Fruit Custard Special D0562",
+    )
+    assert turn["error"] is None
+    assert turn["review"] is not None
+    assert turn["cart"]["items"][0]["dish_id"] == "D0562"
+    assert len(model.requests) == 2
+    assert turn["usage"]["requests"] == 2
+    repair_feedback = json.loads(model.requests[1][-1]["content"])
+    assert repair_feedback["code"] == "invalid_arguments"
+    assert repair_feedback["tool"] == "add_to_cart"
+
+
+def test_bounded_tool_arg_repair_stops_after_one_retry_and_respects_budget():
+    exhausted, exhausted_model = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_bad_1",
+                        "type": "function",
+                        "function": {"name": "add_to_cart", "arguments": "{not-json"},
+                    }
+                ]
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_bad_2",
+                        "type": "function",
+                        "function": {"name": "add_to_cart", "arguments": "{still-bad"},
+                    }
+                ]
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_never",
+                        "type": "function",
+                        "function": {
+                            "name": "add_to_cart",
+                            "arguments": json.dumps(
+                                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}
+                            ),
+                        },
+                    }
+                ]
+            ),
+        ],
+        "Add Fruit Custard Special D0562",
+    )
+    assert exhausted["error"] == "model_invalid_tool_args"
+    assert len(exhausted_model.requests) == 2
+    assert exhausted["usage"]["requests"] == 2
+
+    budget_capped, capped_model = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_bad",
+                        "type": "function",
+                        "function": {"name": "add_to_cart", "arguments": "{not-json"},
+                    }
+                ]
+            ),
+        ],
+        "Add Fruit Custard Special D0562",
+        request_limit=1,
+    )
+    assert budget_capped["error"] == "model_invalid_tool_args"
+    assert len(capped_model.requests) == 1
+    assert budget_capped["usage"]["requests"] == 1
+
+
+def test_exact_dish_id_resolves_deterministically_when_model_guesses_wrong_restaurant():
+    turn, model = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "add_to_cart",
+                            "arguments": json.dumps(
+                                {"restaurant_id": "R999", "dish_id": "D0562", "quantity": 1}
+                            ),
+                        },
+                    }
+                ]
+            )
+        ],
+        "Add d0562",
+    )
+    assert turn["error"] is None
+    assert turn["review"] is not None
+    assert [item["dish_id"] for item in turn["cart"]["items"]] == ["D0562"]
+    assert turn["cart"]["restaurant_id"] == "R023"
+    assert any(
+        tool["name"] == "search_restaurants" and tool["outcome"] == "ok" for tool in turn["tools"]
+    )
+    system_text = " ".join(m["content"] for m in model.requests[0] if m["role"] == "system")
+    assert "D0562 belongs to restaurant R023" in system_text
+    assert "Fruit Custard Special" not in system_text

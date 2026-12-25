@@ -1,12 +1,32 @@
 from collections import defaultdict
 from pathlib import Path
-from re import findall, split
+from re import findall
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from twiggy_genie.delivery import Coordinates, travel_minutes
-from twiggy_genie.evaluation import Diet, EvaluationCustomer, NonBlank
+from twiggy_genie.evaluation import (
+    ALLERGEN_ALIASES,
+    BROAD_ALLERGEN_EXPANSIONS,
+    KNOWN_ALLERGENS,
+    Diet,
+    EvaluationCustomer,
+    NonBlank,
+    canonical_allergen,
+    expand_allergen,
+    unrecognized_allergens,
+)
+
+__all__ = [
+    "ALLERGEN_ALIASES",
+    "BROAD_ALLERGEN_EXPANSIONS",
+    "KNOWN_ALLERGENS",
+    "canonical_allergen",
+    "expand_allergen",
+    "listed_allergen_conflicts",
+    "unrecognized_allergens",
+]
 
 RestaurantId = Annotated[str, StringConstraints(pattern=r"^R[0-9]{3}$")]
 MaximumPrice = Annotated[int, Field(ge=0, description="Per-dish price ceiling in rupees")]
@@ -14,26 +34,6 @@ MinimumRating = Annotated[float, Field(ge=0, le=5, description="Restaurant ratin
 MaximumEta = Annotated[int, Field(ge=0, description="Delivery estimate ceiling in minutes")]
 SearchQuantity = Annotated[int, Field(gt=0, description="Servings to fit in the remaining cart budget")]
 MinimumSpice = Annotated[int, Field(ge=0, description="Minimum catalog spice level")]
-
-ALLERGEN_ALIASES = {
-    "eggs": "egg",
-    "peanuts": "peanut",
-    "groundnut": "peanut",
-    "groundnuts": "peanut",
-    "ground_nut": "peanut",
-    "ground_nuts": "peanut",
-    "tree_nuts": "tree_nut",
-    "milk": "dairy",
-    "milk_products": "dairy",
-    "dairy_products": "dairy",
-    "cow_milk": "dairy",
-    "cow's_milk": "dairy",
-    "casein": "dairy",
-    "whey": "dairy",
-    "soya": "soy",
-    "soybean": "soy",
-    "soybeans": "soy",
-}
 
 
 class Restaurant(BaseModel):
@@ -133,13 +133,14 @@ def allows_diet(diet: Diet, dish: Dish) -> bool:
             return True
 
 
-def canonical_allergen(tag: str) -> str:
-    normalized = "_".join(split(r"[\s_-]+", tag.strip().casefold()))
-    return ALLERGEN_ALIASES.get(normalized, normalized)
-
-
 def listed_allergen_conflicts(allergens: set[str], dish: Dish) -> set[str]:
-    return allergens.intersection(canonical_allergen(tag) for tag in dish.allergens)
+    customer_allergens: set[str] = set()
+    for tag in allergens:
+        customer_allergens.update(expand_allergen(tag))
+    dish_allergens: set[str] = set()
+    for tag in dish.allergens:
+        dish_allergens.update(expand_allergen(tag))
+    return customer_allergens.intersection(dish_allergens)
 
 
 def search_menus(

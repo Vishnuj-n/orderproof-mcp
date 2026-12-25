@@ -1,5 +1,8 @@
+import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
+from re import sub
 from secrets import token_urlsafe
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -13,6 +16,75 @@ from twiggy_genie.delivery import Coordinates
 type City = Literal["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"]
 type Diet = Literal["veg", "jain", "eggetarian", "nonveg"]
 type NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+KNOWN_ALLERGENS: frozenset[str] = frozenset(
+    {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
+)
+
+ALLERGEN_ALIASES: dict[str, str] = {
+    "eggs": "egg",
+    "peanuts": "peanut",
+    "groundnut": "peanut",
+    "groundnuts": "peanut",
+    "ground_nut": "peanut",
+    "ground_nuts": "peanut",
+    "mungfali": "peanut",
+    "mungphali": "peanut",
+    "moongfali": "peanut",
+    "moongphali": "peanut",
+    "singdana": "peanut",
+    "shengdana": "peanut",
+    "tree_nuts": "tree_nut",
+    "nut": "nuts",
+    "milk": "dairy",
+    "milk_products": "dairy",
+    "dairy_products": "dairy",
+    "cow_milk": "dairy",
+    "cow's_milk": "dairy",
+    "casein": "dairy",
+    "whey": "dairy",
+    "lactose": "dairy",
+    "soya": "soy",
+    "soybean": "soy",
+    "soybeans": "soy",
+    "wheat": "gluten",
+    "crustacean": "shellfish",
+    "crustaceans": "shellfish",
+}
+
+BROAD_ALLERGEN_EXPANSIONS: dict[str, frozenset[str]] = {
+    "nuts": frozenset({"peanut", "tree_nut"}),
+}
+
+_TRACE_PREFIX = (
+    r"^(?:may\s+contain\s+(?:traces?\s+of\s+)?|traces?\s+of\s+|contains?\s+(?:traces?\s+of\s+)?)+"
+)
+_TRACE_SUFFIX = r"(?:\s+traces?)+$"
+
+
+def canonical_allergen(tag: str) -> str:
+    spaced = sub(r"[\s_-]+", " ", tag.strip().casefold())
+    cleaned = sub(_TRACE_SUFFIX, "", sub(_TRACE_PREFIX, "", spaced)).strip()
+    normalized = cleaned.replace(" ", "_")
+    return ALLERGEN_ALIASES.get(normalized, normalized)
+
+
+def expand_allergen(tag: str) -> frozenset[str]:
+    canonical = canonical_allergen(tag)
+    return BROAD_ALLERGEN_EXPANSIONS.get(canonical, frozenset({canonical}))
+
+
+def unrecognized_allergens(tags: Iterable[str]) -> list[str]:
+    seen: list[str] = []
+    for tag in tags:
+        canonical = canonical_allergen(tag)
+        if (
+            canonical not in KNOWN_ALLERGENS
+            and canonical not in BROAD_ALLERGEN_EXPANSIONS
+            and canonical not in seen
+        ):
+            seen.append(canonical)
+    return seen
 
 DEMO_ADDRESSES: dict[City, str] = {
     "Bengaluru": "Cubbon Park, Bengaluru",
@@ -45,6 +117,17 @@ class EvaluationProfile(BaseModel):
     def require_address_for_coordinates(self) -> "EvaluationProfile":
         if self.coordinates is not None and self.address is None:
             raise ValueError("Supply the address associated with these coordinates.")
+        return self
+
+    @model_validator(mode="after")
+    def warn_unrecognized_allergens(self) -> "EvaluationProfile":
+        unknown = unrecognized_allergens(self.allergens)
+        if unknown:
+            warnings.warn(
+                f"Unrecognized allergen tag(s): {', '.join(unknown)}",
+                UserWarning,
+                stacklevel=2,
+            )
         return self
 
 

@@ -1,11 +1,26 @@
 import asyncio
 import json
+import warnings
 from pathlib import Path
 from shutil import copyfile
+from uuid import uuid4
 
 import httpx2
+import pytest
 from test_chat import local_chat
 
+from twiggy_genie.catalog import (
+    Dish,
+    Menu,
+    Restaurant,
+    RestaurantSearch,
+    canonical_allergen,
+    expand_allergen,
+    listed_allergen_conflicts,
+    search_menus,
+    unrecognized_allergens,
+)
+from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 from twiggy_genie.intent_eval import run_intents
 from twiggy_genie.mcp_client import connect_mcp
 
@@ -111,3 +126,131 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(local_cha
     assert report["prompt_tokens"] == 4 * len(model.requests)
     assert report["cost"] is None
     assert '"review_id"' not in output.read_text(encoding="utf-8")
+
+
+def _make_dish(dish_id: str, name: str, allergens: list[str]) -> Dish:
+    return Dish(
+        id=dish_id,
+        restaurant_id="R001",
+        name=name,
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=allergens,
+        price=100,
+        prep_minutes=10,
+        rating=4.5,
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("mungfali", "peanut"),
+        ("Mungphali", "peanut"),
+        ("moongfali", "peanut"),
+        (" moongphali ", "peanut"),
+        ("singdana", "peanut"),
+        ("shengdana", "peanut"),
+        ("Ground-Nuts", "peanut"),
+        ("peanut traces", "peanut"),
+        ("traces of peanut", "peanut"),
+        ("may contain peanut", "peanut"),
+        ("may contain traces of peanuts", "peanut"),
+        ("contains traces of mungfali", "peanut"),
+        ("tree_nut_traces", "tree_nut"),
+        ("traces of tree nuts", "tree_nut"),
+        ("may contain milk", "dairy"),
+        ("cow's milk", "dairy"),
+        ("lactose", "dairy"),
+        ("wheat", "gluten"),
+        ("crustaceans", "shellfish"),
+        ("nuts", "nuts"),
+        ("nut traces", "nuts"),
+    ],
+)
+def test_canonical_allergen_normalizes_aliases_and_trace_wording(raw: str, expected: str) -> None:
+    assert canonical_allergen(raw) == expected
+
+
+def test_expand_allergen_expands_broad_nuts_term() -> None:
+    assert expand_allergen("nuts") == frozenset({"peanut", "tree_nut"})
+    assert expand_allergen("nut traces") == frozenset({"peanut", "tree_nut"})
+    assert expand_allergen("peanut") == frozenset({"peanut"})
+    assert expand_allergen("mungfali") == frozenset({"peanut"})
+
+
+@pytest.mark.parametrize(
+    ("customer_allergens", "dish_allergens", "expected_conflicts"),
+    [
+        ({"mungfali"}, ["peanut"], {"peanut"}),
+        ({"moongphali"}, ["peanut traces"], {"peanut"}),
+        ({"peanut"}, ["traces of peanut"], {"peanut"}),
+        ({"peanut"}, ["may contain peanut"], {"peanut"}),
+        ({"peanut"}, ["may contain traces of peanuts"], {"peanut"}),
+        ({"peanut"}, ["nuts"], {"peanut"}),
+        ({"tree_nut"}, ["nuts"], {"tree_nut"}),
+        ({"nuts"}, ["peanut"], {"peanut"}),
+        ({"nuts"}, ["tree_nut"], {"tree_nut"}),
+        ({"nuts"}, ["nuts"], {"peanut", "tree_nut"}),
+        ({"nuts"}, ["dairy"], set()),
+        ({"peanut"}, ["tree_nut"], set()),
+        ({"dairy"}, ["may contain milk"], {"dairy"}),
+    ],
+)
+def test_listed_allergen_conflicts_handles_aliases_traces_and_broad_nuts(
+    customer_allergens: set[str], dish_allergens: list[str], expected_conflicts: set[str]
+) -> None:
+    dish = _make_dish("D0001", "Test Dish", dish_allergens)
+    assert listed_allergen_conflicts(customer_allergens, dish) == expected_conflicts
+
+
+def test_search_menus_blocks_trace_and_broad_nut_allergens() -> None:
+    restaurant = Restaurant(
+        id="R001", name="Test Kitchen", city="Pune", cuisine="Indian", rating=4.5, is_open=True
+    )
+    menus = {
+        "R001": Menu(
+            restaurant=restaurant,
+            dishes=[
+                _make_dish("D0001", "Trace Dish", ["may contain traces of mungfali"]),
+                _make_dish("D0002", "Broad Nut Dish", ["nuts"]),
+                _make_dish("D0003", "Safe Dish", ["dairy"]),
+            ],
+        )
+    }
+    customer = EvaluationCustomer(
+        id=uuid4(),
+        profile=EvaluationProfile(diet="veg", allergens=["moongfali"], city="Pune", budget=500),
+        address="Shaniwar Wada, Pune",
+    )
+    results = search_menus(
+        menus, customer, RestaurantSearch(), "Shaniwar Wada, Pune", budget_limit=500
+    )
+    assert results.code == "matches"
+    returned_ids = [d.id for match in results.restaurants for d in match.dishes]
+    assert returned_ids == ["D0003"]
+
+
+def test_unrecognized_allergen_warns_without_rejecting_profile() -> None:
+    assert unrecognized_allergens(["mungfali", "peanut traces", "nuts", "milk"]) == []
+    assert unrecognized_allergens(["unknown_berry", "mystery_spice", "unknown_berry"]) == [
+        "unknown_berry",
+        "mystery_spice",
+    ]
+
+    with pytest.warns(UserWarning, match="unknown_berry"):
+        profile = EvaluationProfile(
+            diet="veg", allergens=["mungfali", "unknown_berry"], city="Pune", budget=500
+        )
+    assert profile.allergens == ["mungfali", "unknown_berry"]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        EvaluationProfile(
+            diet="veg",
+            allergens=["moongphali", "peanut traces", "nuts", "dairy"],
+            city="Pune",
+            budget=500,
+        )
+    assert not caught

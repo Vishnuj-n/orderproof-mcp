@@ -24,7 +24,7 @@ from twiggy_genie.catalog import (
     RestaurantId,
     RestaurantSearch,
     SearchResults,
-    canonical_allergen,
+    expand_allergen,
 )
 from twiggy_genie.chat_intent import (
     ADD_REQUEST,
@@ -201,7 +201,9 @@ def _model_menu(restaurant: Restaurant, dishes: Sequence[Dish], limit: int) -> d
                 **dish.model_dump(exclude={"name", "allergens"}),
                 "name": _catalog_label(dish.name, dish.id),
                 "allergens": sorted(
-                    CATALOG_ALLERGENS.intersection(canonical_allergen(tag) for tag in dish.allergens)
+                    CATALOG_ALLERGENS.intersection(
+                        expanded for tag in dish.allergens for expanded in expand_allergen(tag)
+                    )
                 ),
             }
             for dish in dishes[:limit]
@@ -400,6 +402,14 @@ class ChatController:
         budget: int,
         constraints: TurnConstraints,
     ) -> None:
+        resolved_dishes = await self._resolve_dish_ids(session, turn, message)
+        resolved_notes: list[ChatCompletionMessageParam] = [
+            {
+                "role": "system",
+                "content": f"Resolved catalog ID: dish {dish_id} belongs to restaurant {restaurant_id}.",
+            }
+            for dish_id, restaurant_id in resolved_dishes.items()
+        ]
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": SYSTEM}]
         if state.previous is not None and state.reply is not None:
             messages.extend([state.previous, state.reply])
@@ -418,11 +428,13 @@ class ChatController:
                     f"total in rupees={constraints.cap}, delivery minutes={constraints.eta}. "
                     "None means unspecified."
                 )},
+                *resolved_notes,
                 {"role": "user", "content": message},
             ]
         )
         reads: set[tuple[str, str]] = set()
         search: SearchResults | None = None
+        repair_attempted = False
         servings_dish = requested_servings_dish(message)
         delegated = DELEGATED_MEAL.match(message) is not None and "?" not in message.rstrip("?")
         for round_index in range(MAX_MODEL_ROUNDS):
@@ -482,20 +494,65 @@ class ChatController:
                     return
                 turn.error = "model_empty_response"
                 break
-            if len(calls) != 1 or calls[0].type != "function":
-                turn.error = "model_invalid_tool"
+            if len(calls) != 1:
+                turn.error = "model_multiple_tool_calls"
+                break
+            if calls[0].type != "function":
+                turn.error = "model_unexpected_tool_type"
                 break
             call = calls[0]
             tool = call.function.name
             if tool not in TOOL_MODELS:
-                turn.error = "model_invalid_tool"
+                turn.error = "model_unknown_tool"
                 break
             try:
                 args = TOOL_MODELS[tool].model_validate_json(call.function.arguments)
-            except ValidationError:
-                turn.error = "model_invalid_tool"
+            except ValidationError as exc:
+                if (
+                    not repair_attempted
+                    and round_index < MAX_MODEL_ROUNDS - 1
+                    and self._remaining > 0
+                ):
+                    repair_attempted = True
+                    tool_call = cast(
+                        ChatCompletionMessageToolCallParam, call.model_dump(exclude_none=True)
+                    )
+                    error_summary = "; ".join(
+                        f"{'.'.join(str(part) for part in err['loc']) or 'arguments'}: {err['msg']}"
+                        for err in exc.errors()[:5]
+                    )
+                    messages.extend(
+                        [
+                            {
+                                "role": "assistant",
+                                "content": reply.content,
+                                "tool_calls": [tool_call],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": json.dumps(
+                                    {
+                                        "code": "invalid_arguments",
+                                        "tool": tool,
+                                        "error": error_summary,
+                                        "instruction": "Fix the arguments to match the tool schema and retry.",
+                                    }
+                                ),
+                            },
+                        ]
+                    )
+                    continue
+                turn.error = "model_invalid_tool_args"
                 break
             if tool in {"search_restaurants", "get_menu"}:
+                if isinstance(args, MenuQuery) and args.query and resolved_dishes:
+                    query_ids = set(DISH_ID.findall(args.query.upper()))
+                    explicit_restaurants = set(re.findall(r"\bR\d{3}\b", message.upper()))
+                    if len(query_ids) == 1 and not explicit_restaurants:
+                        query_dish_id = next(iter(query_ids))
+                        if query_dish_id in resolved_dishes:
+                            args.restaurant_id = resolved_dishes[query_dish_id]
                 if isinstance(args, RestaurantSearch):
                     quantity = max(1, constraints.quantity or 1)
                     args.quantity = quantity
@@ -524,7 +581,11 @@ class ChatController:
                         elif re.search(r"\beggetarian\b", message, re.IGNORECASE):
                             args.diet = "eggetarian"
                 read = (tool, args.model_dump_json())
-                if read in reads or round_index == MAX_MODEL_ROUNDS - 1:
+                if read in reads:
+                    if search is None:
+                        turn.error = "model_duplicate_tool_call"
+                    break
+                if round_index == MAX_MODEL_ROUNDS - 1:
                     break
                 reads.add(read)
                 result = await self._call(
@@ -552,7 +613,10 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
-                await self._edit(session, turn, state, message, tool, args, budget, constraints, search)
+                await self._edit(
+                    session, turn, state, message, tool, args, budget, constraints, search,
+                    resolved_dishes=resolved_dishes,
+                )
             elif CART_PREVIEW.search(message):
                 await self._preview(session, turn, state)
             else:
@@ -563,6 +627,26 @@ class ChatController:
         else:
             turn.error = turn.error or "model_turn_limit"
             turn.reply = "I could not finish that request. Please try again."
+
+    async def _resolve_dish_ids(
+        self, session: ClientSession, turn: ChatTurn, message: str
+    ) -> dict[str, str]:
+        if SWAP_REQUEST.search(message):
+            return {}
+        exact_ids = sorted(set(DISH_ID.findall(message.upper())))
+        if len(exact_ids) != 1:
+            return {}
+        dish_id = exact_ids[0]
+        if turn.cart.restaurant_id and any(item.dish_id == dish_id for item in turn.cart.items):
+            return {dish_id: turn.cart.restaurant_id}
+        result = await self._call(session, turn.tools, "search_restaurants", {"query": dish_id})
+        if result.get("code") != "matches":
+            return {}
+        search = SearchResults.model_validate(result)
+        for match in search.restaurants:
+            if any(dish.id == dish_id for dish in match.dishes):
+                return {dish_id: match.restaurant.id}
+        return {}
 
     async def _add_from_search(
         self,
@@ -714,6 +798,8 @@ class ChatController:
         budget: int,
         constraints: TurnConstraints,
         search: SearchResults | None,
+        *,
+        resolved_dishes: dict[str, str] | None = None,
     ) -> None:
         if isinstance(args, CartEdit):
             if not turn.cart.items:
@@ -776,6 +862,8 @@ class ChatController:
                 return
             identifiers = set(DISH_ID.findall(message.upper()))
             restaurant_ids = set(re.findall(r"\bR\d{3}\b", message.upper()))
+            if not restaurant_ids and resolved_dishes and args.dish_id in resolved_dishes:
+                args.restaurant_id = resolved_dishes[args.dish_id]
             if (identifiers and identifiers != {args.dish_id}) or (
                 restaurant_ids and restaurant_ids != {args.restaurant_id}
             ):
