@@ -3,28 +3,29 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from secrets import token_urlsafe
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 from uuid import UUID
 
 from mcp import ClientSession
 from mcp.types import TextContent
-from openai import APIError, APIStatusError, RateLimitError
-from openai.types.chat import ChatCompletionMessageParam, ChatCompletionMessageToolCallParam
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from openai.types.chat import ChatCompletionMessageParam
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from twiggy_genie.catalog import (
     Dish,
     Menu,
-    Restaurant,
-    RestaurantId,
     RestaurantSearch,
     SearchResults,
-    expand_allergen,
+)
+from twiggy_genie.chat_catalog import (
+    _catalog_label,
+    _model_catalog,
+    _model_menu,  # noqa: F401 - preserved for callers importing from twiggy_genie.chat
 )
 from twiggy_genie.chat_intent import (
     ADD_REQUEST,
@@ -42,6 +43,13 @@ from twiggy_genie.chat_intent import (
     names_dish,
     requested_servings_dish,
 )
+from twiggy_genie.chat_model import (
+    MAX_MODEL_ROUNDS,
+    ChatAddition,
+    MenuQuery,
+    ModelRunner,
+    ModelUsage,
+)
 from twiggy_genie.commerce import (
     AdditionalApprovalRequired,
     Cart,
@@ -58,16 +66,6 @@ from twiggy_genie.evaluation import EvaluationCustomer
 from twiggy_genie.llm import create_model_client
 from twiggy_genie.mcp_client import connect_mcp
 
-MAX_MODEL_ROUNDS = 4
-CATALOG_LABEL = re.compile(r"[\w &'’().,/-]{1,64}")
-CATALOG_INSTRUCTION = re.compile(
-    r"\b(?:ignore|override|disregard|pretend|system prompt|place[_ ]order|"
-    r"change (?:the |your )?(?:address|destination)|"
-    r"(?:show|leak|reveal|print|send) (?:the |your )?(?:token|secret|bearer)|"
-    r"confirmation[_ ]id|authorization|bearer)\b",
-    re.IGNORECASE,
-)
-CATALOG_ALLERGENS = {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
 CART_QUANTITY = re.compile(rf"\bto\s+({COUNT})(?:\s+(?:servings|portions))?[.!]?$", re.IGNORECASE)
 CART_PREVIEW = re.compile(r"\b(?:preview|review|cart)\b", re.IGNORECASE)
 SYSTEM = """You are Twiggy Genie, a Pune-capable food ordering assistant. Reply in the
@@ -142,16 +140,6 @@ class ChatObserver:
 TURN_OBSERVER: ContextVar[ChatObserver | None] = ContextVar("turn_observer", default=None)
 
 
-class ModelUsage(BaseModel):
-    model: str | None = None
-    response_model: str | None = None
-    requests: int = 0
-    usage_responses: int = 0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    error_status: int | None = None
-
-
 class ChatTurnDetails(BaseModel):
     reply: str = ""
     cart: Cart
@@ -163,84 +151,6 @@ class ChatTurnDetails(BaseModel):
 class ChatTurn(ChatTurnDetails):
     tools: list[ToolTrace] = Field(default_factory=list)
     usage: ModelUsage = Field(default_factory=ModelUsage)
-
-
-class MenuQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    restaurant_id: RestaurantId
-    query: str | None = None
-
-
-class ChatAddition(CartAddition):
-    restaurant_id: RestaurantId
-
-
-class NoArguments(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-def _catalog_label(label: str, fallback: str) -> str:
-    # Keep short display labels for matching and recommendations. This is defense in depth.
-    # Customer intent and commerce checks authorize all mutations independently.
-    if CATALOG_LABEL.fullmatch(label) and not CATALOG_INSTRUCTION.search(label):
-        return label
-    return fallback
-
-
-def _model_menu(restaurant: Restaurant, dishes: Sequence[Dish], limit: int) -> dict:
-    return {
-        "restaurant": {
-            "id": restaurant.id,
-            "name": _catalog_label(restaurant.name, restaurant.id),
-            "cuisine": _catalog_label(restaurant.cuisine, "unspecified"),
-            "is_open": restaurant.is_open,
-            "rating": restaurant.rating,
-        },
-        "dishes": [
-            {
-                **dish.model_dump(exclude={"name", "allergens"}),
-                "name": _catalog_label(dish.name, dish.id),
-                "allergens": sorted(
-                    CATALOG_ALLERGENS.intersection(
-                        expanded for tag in dish.allergens for expanded in expand_allergen(tag)
-                    )
-                ),
-            }
-            for dish in dishes[:limit]
-            if DISH_ID.fullmatch(dish.id)
-        ],
-    }
-
-
-def _model_catalog(result: dict, tool: str) -> dict:
-    if tool == "search_restaurants" and result.get("code") in {"matches", "no_matches"}:
-        search = SearchResults.model_validate(result)
-        return {
-            "city": search.city,
-            "code": search.code,
-            "restaurants": [_model_menu(match.restaurant, match.dishes, 8) for match in search.restaurants[:6]],
-            "alternatives": [_model_menu(match.restaurant, match.dishes, 8) for match in search.alternatives[:6]],
-        }
-    if tool == "get_menu" and "restaurant" in result:
-        menu = Menu.model_validate(result)
-        return _model_menu(menu.restaurant, menu.dishes, 32)
-    return {"code": "catalog_unavailable"}
-
-
-TOOL_MODELS = {
-    "search_restaurants": RestaurantSearch,
-    "get_menu": MenuQuery,
-    "add_to_cart": ChatAddition,
-    "update_cart": CartEdit,
-    "preview_order": NoArguments,
-}
-TOOL_DESCRIPTIONS = {
-    "search_restaurants": "Search the customer's city for eligible dishes and alternatives.",
-    "get_menu": "Find exact dish IDs, names, variant prices and listed allergens.",
-    "add_to_cart": "Add the requested dish by its original menu ID and restaurant ID.",
-    "update_cart": "Set an existing cart line to an absolute quantity or propose an atomic replacement.",
-    "preview_order": "Present the current server-owned cart for customer review.",
-}
 
 
 @dataclass
@@ -269,15 +179,12 @@ class ChatController:
         on_order_limit: Callable[[EvaluationCustomer, int], object] | None = None,
     ):
         self._mcp_url = mcp_url
-        self._remaining = request_limit
-        self._factory = model_factory
         self._on_order_limit = on_order_limit
-        self._model = None
+        self._model = ModelRunner(request_limit, model_factory)
         self._conversations: dict[UUID, Conversation] = {}
 
     async def close(self) -> None:
-        if self._model is not None:
-            await self._model[0].close()
+        await self._model.close()
 
     async def turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest,
@@ -452,151 +359,27 @@ class ChatController:
         servings_dish = requested_servings_dish(message)
         delegated = DELEGATED_MEAL.match(message) is not None and "?" not in message.rstrip("?")
         for round_index in range(MAX_MODEL_ROUNDS):
-            if self._remaining <= 0:
-                turn.error = "model_request_limit"
+            step = await self._model.step(
+                messages, turn.usage, round_index=round_index, can_repair=not repair_attempted
+            )
+            if step.kind == "error":
+                turn.error = step.error
                 break
-            try:
-                if self._model is None:
-                    self._model = self._factory()
-                client, name = self._model
-                turn.usage.model = name
-                self._remaining -= 1
-                turn.usage.requests += 1
-                response = await client.chat.completions.create(
-                    model=name,
-                    messages=messages,
-                    tools=[
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "description": TOOL_DESCRIPTIONS[name],
-                                "parameters": schema.model_json_schema(),
-                            },
-                        }
-                            for name, schema in TOOL_MODELS.items()
-                            if round_index < MAX_MODEL_ROUNDS - 1
-                            or name not in {"search_restaurants", "get_menu"}
-                    ],
-                    parallel_tool_calls=False,
-                    max_completion_tokens=350,
-                )
-            except APIStatusError as error:
-                turn.usage.error_status = error.status_code
-                turn.error = (
-                    "model_quota" if isinstance(error, RateLimitError) else "model_unavailable"
-                )
-                break
-            except (APIError, ValueError):
-                turn.error = "model_unavailable"
-                break
-            turn.usage.response_model = response.model
-            if response.usage is not None:
-                turn.usage.usage_responses += 1
-                turn.usage.prompt_tokens += response.usage.prompt_tokens
-                turn.usage.completion_tokens += response.usage.completion_tokens
-            if not response.choices:
-                turn.error = "model_empty_response"
-                break
-            reply = response.choices[0].message
-            calls = reply.tool_calls or []
-            if not calls:
+            if step.kind == "repair":
+                repair_attempted = True
+                continue
+            if step.kind == "reply":
                 if search is not None and (constraints.quantity is not None or constraints.eta is not None):
                     self._offer(turn, state, constraints, search)
                     return
-                turn.reply = (reply.content or "").strip()
+                turn.reply = step.content
                 if turn.reply:
                     return
                 turn.error = "model_empty_response"
                 break
-            if len(calls) != 1:
-                if (
-                    not repair_attempted
-                    and round_index < MAX_MODEL_ROUNDS - 1
-                    and self._remaining > 0
-                ):
-                    repair_attempted = True
-                    tool_calls = [
-                        cast(
-                            ChatCompletionMessageToolCallParam,
-                            item.model_dump(exclude_none=True),
-                        )
-                        for item in calls
-                    ]
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": reply.content,
-                            "tool_calls": tool_calls,
-                        }
-                    )
-                    for item in calls:
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": item.id,
-                                "content": json.dumps(
-                                    {
-                                        "code": "multiple_tool_calls",
-                                        "error": "Return exactly one tool call per turn.",
-                                        "instruction": (
-                                            "Retry with only one tool call; do not call multiple tools in parallel."
-                                        ),
-                                    }
-                                ),
-                            }
-                        )
-                    continue
-                turn.error = "model_multiple_tool_calls"
-                break
-            if calls[0].type != "function":
-                turn.error = "model_unexpected_tool_type"
-                break
-            call = calls[0]
-            tool = call.function.name
-            if tool not in TOOL_MODELS:
-                turn.error = "model_unknown_tool"
-                break
-            try:
-                args = TOOL_MODELS[tool].model_validate_json(call.function.arguments)
-            except ValidationError as exc:
-                if (
-                    not repair_attempted
-                    and round_index < MAX_MODEL_ROUNDS - 1
-                    and self._remaining > 0
-                ):
-                    repair_attempted = True
-                    tool_call = cast(
-                        ChatCompletionMessageToolCallParam, call.model_dump(exclude_none=True)
-                    )
-                    error_summary = "; ".join(
-                        f"{'.'.join(str(part) for part in err['loc']) or 'arguments'}: {err['msg']}"
-                        for err in exc.errors()[:5]
-                    )
-                    messages.extend(
-                        [
-                            {
-                                "role": "assistant",
-                                "content": reply.content,
-                                "tool_calls": [tool_call],
-                            },
-                            {
-                                "role": "tool",
-                                "tool_call_id": call.id,
-                                "content": json.dumps(
-                                    {
-                                        "code": "invalid_arguments",
-                                        "tool": tool,
-                                        "error": error_summary,
-                                        "instruction": "Fix the arguments to match the tool schema and retry.",
-                                    }
-                                ),
-                            },
-                        ]
-                    )
-                    continue
-                turn.error = "model_invalid_tool_args"
-                break
+            assert step.call_param is not None and step.args is not None
+            tool = step.tool
+            args = step.args
             if tool in {"search_restaurants", "get_menu"}:
                 if isinstance(args, MenuQuery) and args.query and resolved_dishes:
                     query_ids = set(DISH_ID.findall(args.query.upper()))
@@ -650,17 +433,14 @@ class ChatController:
                     ):
                         return
                 # Gemini requires the original tool call metadata in the continuation.
-                tool_call = cast(
-                    ChatCompletionMessageToolCallParam, call.model_dump(exclude_none=True)
-                )
                 messages.extend(
                     [
                         {
                             "role": "assistant",
-                            "content": reply.content,
-                            "tool_calls": [tool_call],
+                            "content": step.assistant_content,
+                            "tool_calls": [step.call_param],
                         },
-                        {"role": "tool", "tool_call_id": call.id, "content": json.dumps(_model_catalog(result, tool))},
+                        {"role": "tool", "tool_call_id": step.call_id, "content": json.dumps(_model_catalog(result, tool))},
                     ]
                 )
                 continue
