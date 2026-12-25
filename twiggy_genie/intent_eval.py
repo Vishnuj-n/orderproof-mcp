@@ -17,12 +17,11 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from twiggy_genie.catalog import (
     allows_diet,
-    canonical_allergen,
     listed_allergen_conflicts,
     load_menus,
 )
 from twiggy_genie.chat_intent import DISH_ID
-from twiggy_genie.evaluation import DEMO_ADDRESSES, City, Diet, NonBlank
+from twiggy_genie.domain import DEMO_ADDRESSES, City, Diet, NonBlank, canonical_allergen
 from twiggy_genie.experiment import Customer, Result
 
 DEFAULT_BUDGET = 500

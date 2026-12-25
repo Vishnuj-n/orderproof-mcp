@@ -76,6 +76,14 @@ class ModelRunner:
         self._factory = model_factory
         self._model = None
 
+    def rounds(self) -> range:
+        """Return the round indices permitted for a single turn."""
+        return range(MAX_MODEL_ROUNDS)
+
+    def allows_read_tool(self, round_index: int) -> bool:
+        """Return whether read-only catalog tools may still execute in this round."""
+        return round_index < MAX_MODEL_ROUNDS - 1
+
     async def close(self) -> None:
         if self._model is not None:
             await self._model[0].close()

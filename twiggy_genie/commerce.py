@@ -18,14 +18,13 @@ from twiggy_genie.catalog import (
     RestaurantId,
     RestaurantSearch,
     SearchResults,
-    allows_diet,
-    canonical_allergen,
-    listed_allergen_conflicts,
+    evaluate_dish_eligibility,
     menu_for_query,
     search_menus,
 )
 from twiggy_genie.database import Database
-from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile, NonBlank
+from twiggy_genie.domain import NonBlank, canonical_allergen
+from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 
 AddQuantity = Annotated[int, Field(strict=True, gt=0)]
 EditQuantity = Annotated[int, Field(strict=True, ge=0)]
@@ -244,7 +243,6 @@ class Commerce:
                 yield state
             return
 
-        refusal = None
         with self._database.transaction() as connection:
             if write:
                 connection.execute(
@@ -256,12 +254,7 @@ class Commerce:
             row = connection.execute(query + " FOR UPDATE" if write else query, (owner,)).fetchone()
             state = CustomerCommerce.model_validate(row[0]) if row else CustomerCommerce()
             original = state.model_dump(mode="json") if write else None
-            try:
-                yield state
-            except CartError as error:
-                if error.code != "stale_preview" or not write:
-                    raise
-                refusal = error
+            yield state
             if write:
                 updated = state.model_dump(mode="json")
                 if updated != original:
@@ -269,8 +262,6 @@ class Commerce:
                         "UPDATE twiggy_private.commerce_state SET state = %s WHERE customer_id = %s",
                         (Jsonb(updated), owner),
                     )
-        if refusal is not None:
-            raise refusal
 
     def get_menu(self, restaurant_id: str, query: str | None = None) -> Menu:
         menu = self._menus.get(restaurant_id)
@@ -311,40 +302,7 @@ class Commerce:
             cart = state.cart
             if not cart.items:
                 return
-            checks: list[CartCheck] = []
-            diet_ok = True
-            allergen_ok = True
-            open_ok = True
-            allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
-            for item in cart.items:
-                try:
-                    dish, restaurant = self._find_dish(item.dish_id, self._menus.values())
-                except CartError:
-                    diet_ok = False
-                    allergen_ok = False
-                    open_ok = False
-                    break
-                if restaurant.city != customer.profile.city or not restaurant.is_open:
-                    open_ok = False
-                if not allows_diet(customer.profile.diet, dish):
-                    diet_ok = False
-                if listed_allergen_conflicts(allergens, dish):
-                    allergen_ok = False
-            if diet_ok:
-                checks.append("diet")
-            if allergen_ok:
-                checks.append("listed_allergens")
-            if open_ok:
-                checks.append("restaurant_open")
-            try:
-                self._check_budget(customer, checkout.settings, cart.subtotal)
-            except CartError:
-                pass
-            else:
-                checks.append(
-                    "approved_budget" if cart.subtotal > customer.profile.budget else "default_budget"
-                )
-            new_checks = tuple(checks)
+            new_checks = self._passed_checks(customer, checkout.settings, cart.items, cart.subtotal)
             if new_checks != cart.passed_checks:
                 state.cart = cart.model_copy(
                     update={"passed_checks": new_checks, "revision": cart.revision + 1}
@@ -420,6 +378,7 @@ class Commerce:
             return preview
 
     def place_order(self, customer: EvaluationCustomer, confirmation_id: str) -> Placement:
+        stale_refusal: CartError | None = None
         with self._state(customer.id, write=True) as state:
             confirmation = state.confirmations.get(confirmation_id)
             if confirmation is None:
@@ -430,49 +389,38 @@ class Commerce:
             if now >= confirmation.challenge.expires_at:
                 raise CartError("confirmation_expired", "Review a fresh order preview.")
 
-            stale = CartError(
-                "stale_preview", "The proposed order changed. Review a fresh preview."
-            )
             cart = state.cart
             checkout = self._current_checkout(customer, state)
             approved = confirmation.challenge.summary
-            if (
-                confirmation.state == "stale"
-                or confirmation.profile != customer.profile
-                or cart.revision != approved.cart_revision
-                or checkout.revision != confirmation.settings_revision
-            ):
+            stale_refusal = self._stale_preview_error(
+                customer, confirmation, cart, checkout, approved
+            )
+            if stale_refusal is not None:
+                # Commit the stale state inside _state, then raise outside so both adapters match.
                 confirmation.state = "stale"
-                raise stale
-            try:
-                summary = self._order_summary(customer, cart, checkout)
-            except CartError as error:
-                confirmation.state = "stale"
-                raise stale from error
-            if summary != approved:
-                confirmation.state = "stale"
-                raise stale
-            self._check_budget(customer, checkout.settings, summary.total)
+            else:
+                self._check_budget(customer, checkout.settings, approved.total)
 
-            if summary.is_high_value and not confirmation.is_second_approval:
-                challenge = AdditionalApprovalRequired(
-                    confirmation_id=token_urlsafe(32),
-                    expires_at=now + CONFIRMATION_LIFETIME,
-                    summary=approved,
-                )
-                state.confirmations[challenge.confirmation_id] = Confirmation(
-                    challenge, customer.profile, checkout.revision, is_second_approval=True
-                )
+                if approved.is_high_value and not confirmation.is_second_approval:
+                    challenge = AdditionalApprovalRequired(
+                        confirmation_id=token_urlsafe(32),
+                        expires_at=now + CONFIRMATION_LIFETIME,
+                        summary=approved,
+                    )
+                    state.confirmations[challenge.confirmation_id] = Confirmation(
+                        challenge, customer.profile, checkout.revision, is_second_approval=True
+                    )
+                    confirmation.state = "used"
+                    return Placement(result=challenge)
+
+                order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
+                state.orders[order.order_id] = Delivery(order, self._delivery_clock())
+                state.cart = Cart(revision=cart.revision + 1)
+                if checkout.settings.approved_budget is not None:
+                    state.checkout = checkout.clear_budget_approval()
                 confirmation.state = "used"
-                return Placement(result=challenge)
-
-            order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
-            state.orders[order.order_id] = Delivery(order, self._delivery_clock())
-            state.cart = Cart(revision=cart.revision + 1)
-            if checkout.settings.approved_budget is not None:
-                state.checkout = checkout.clear_budget_approval()
-            confirmation.state = "used"
-            return Placement(result=order)
+                return Placement(result=order)
+        raise stale_refusal
 
     def list_orders(self, customer: EvaluationCustomer) -> list[PlacedOrder]:
         with self._state(customer.id) as state:
@@ -586,27 +534,91 @@ class Commerce:
                     return dish, menu.restaurant
         raise CartError("unknown_dish", "Choose a dish ID from the restaurant's menu.")
 
-    def _checked_item(
-        self, customer: EvaluationCustomer, restaurant: Restaurant, dish: Dish, quantity: int
-    ) -> CartItem:
-        if restaurant.city != customer.profile.city:
-            raise CartError("wrong_city", "Choose a restaurant in your city.")
-        if not restaurant.is_open:
-            raise CartError("restaurant_closed", "Choose a dish from an open restaurant.")
-        self._check_diet(customer, dish)
-        return CartItem(dish_id=dish.id, name=dish.name, unit_price=dish.price, quantity=quantity)
+    def _stale_preview_error(
+        self,
+        customer: EvaluationCustomer,
+        confirmation: Confirmation,
+        cart: Cart,
+        checkout: CheckoutState,
+        approved: OrderSummary,
+    ) -> CartError | None:
+        stale = CartError("stale_preview", "The proposed order changed. Review a fresh preview.")
+        if (
+            confirmation.state == "stale"
+            or confirmation.profile != customer.profile
+            or cart.revision != approved.cart_revision
+            or checkout.revision != confirmation.settings_revision
+        ):
+            return stale
+        try:
+            summary = self._order_summary(customer, cart, checkout)
+        except CartError as error:
+            stale.__cause__ = error
+            return stale
+        if summary != approved:
+            return stale
+        return None
 
     @staticmethod
-    def _check_diet(customer: EvaluationCustomer, dish: Dish) -> None:
-        if not allows_diet(customer.profile.diet, dish):
-            raise CartError("diet_conflict", "Choose a dish allowed by your diet.")
+    def _checked_item(
+        customer: EvaluationCustomer, restaurant: Restaurant, dish: Dish, quantity: int
+    ) -> CartItem:
+        refusal = evaluate_dish_eligibility(customer.profile, restaurant, dish).first_refusal
+        if refusal is not None:
+            raise CartError(*refusal)
+        return CartItem(dish_id=dish.id, name=dish.name, unit_price=dish.price, quantity=quantity)
+
+    def _passed_checks(
+        self,
+        customer: EvaluationCustomer,
+        settings: CheckoutSettings,
+        items: Iterable[CartItem],
+        subtotal: int,
+        *,
+        raise_on_budget: bool = False,
+    ) -> tuple[CartCheck, ...]:
+        item_list = tuple(items)
+        if not item_list:
+            return ()
+        diet_ok = True
+        allergen_ok = True
+        open_ok = True
         allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
-        conflicts = sorted(listed_allergen_conflicts(allergens, dish))
-        if conflicts:
-            raise CartError(
-                "allergen_conflict",
-                f"The catalog lists {', '.join(conflicts)}. Choose a different dish.",
+        for item in item_list:
+            try:
+                dish, restaurant = self._find_dish(item.dish_id, self._menus.values())
+            except CartError:
+                diet_ok = False
+                allergen_ok = False
+                open_ok = False
+                break
+            eligibility = evaluate_dish_eligibility(
+                customer.profile, restaurant, dish, canonical_allergens=allergens
             )
+            if not eligibility.diet_ok:
+                diet_ok = False
+            if not eligibility.allergen_ok:
+                allergen_ok = False
+            if not eligibility.restaurant_open_ok:
+                open_ok = False
+
+        checks: list[CartCheck] = []
+        if diet_ok:
+            checks.append("diet")
+        if allergen_ok:
+            checks.append("listed_allergens")
+        if open_ok:
+            checks.append("restaurant_open")
+        try:
+            self._check_budget(customer, settings, subtotal)
+        except CartError:
+            if raise_on_budget:
+                raise
+        else:
+            checks.append(
+                "approved_budget" if subtotal > customer.profile.budget else "default_budget"
+            )
+        return tuple(checks)
 
     def _save(
         self,
@@ -616,22 +628,21 @@ class Commerce:
         restaurant_id: RestaurantId | None,
     ) -> Cart:
         current = state.cart
-        subtotal = sum(item.unit_price * item.quantity for item in items.values())
+        item_tuple = tuple(items.values())
+        subtotal = sum(item.unit_price * item.quantity for item in item_tuple)
         checkout = self._current_checkout(customer, state).settings
-        checks: tuple[CartCheck, ...] = ("diet", "listed_allergens", "restaurant_open") if items else ()
-        try:
-            self._check_budget(customer, checkout, subtotal)
-        except CartError:
-            if subtotal >= current.subtotal:
-                raise
-        else:
-            if items:
-                checks += ("approved_budget" if subtotal > customer.profile.budget else "default_budget",)
-        if tuple(items.values()) == current.items:
+        checks = self._passed_checks(
+            customer,
+            checkout,
+            item_tuple,
+            subtotal,
+            raise_on_budget=subtotal >= current.subtotal,
+        )
+        if item_tuple == current.items:
             return current
         cart = Cart(
-            restaurant_id=restaurant_id if items else None,
-            items=tuple(items.values()),
+            restaurant_id=restaurant_id if item_tuple else None,
+            items=item_tuple,
             subtotal=subtotal,
             revision=current.revision + 1,
             passed_checks=checks,

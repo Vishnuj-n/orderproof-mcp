@@ -69,13 +69,12 @@ from twiggy_genie.commerce import (
     PlaceOrderRequest,
 )
 from twiggy_genie.database import Database, DatabaseUnavailable
+from twiggy_genie.domain import Diet, NonBlank
 from twiggy_genie.evaluation import (
-    Diet,
     EvaluationCustomer,
     EvaluationCustomers,
     EvaluationProfile,
     EvaluationToken,
-    NonBlank,
 )
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
@@ -148,6 +147,14 @@ def reject_unknown_arguments(ctx: Context, allowed: Collection[str] = ()) -> Non
     arguments = (ctx.request_context.params or {}).get("arguments") or {}
     if set(arguments).difference(allowed):
         raise ToolError("invalid_arguments: Use only arguments listed in the tool schema.")
+
+
+def mcp_call(call: Callable[[], BaseModel], ctx: Context, allowed: Collection[str]) -> CallToolResult:
+    reject_unknown_arguments(ctx, allowed)
+    try:
+        return mcp_result(call())
+    except CartError as error:
+        return mcp_refusal(error)
 
 
 class CustomerAccessToken(AccessToken):
@@ -241,6 +248,28 @@ def create_app(
                 evaluation_customer=evaluation,
             )
 
+    def account_service() -> SupabaseAccounts:
+        if accounts is None:
+            raise HTTPException(status_code=503, detail="Web sign-in is not configured.")
+        return accounts
+
+    @asynccontextmanager
+    async def locked_customer(
+        identity: EvaluationCustomer | UUID,
+        token: str,
+        *,
+        missing_profile: Callable[[], Exception],
+    ) -> AsyncIterator[EvaluationCustomer]:
+        if isinstance(identity, EvaluationCustomer):
+            yield identity
+            return
+        service = account_service()
+        async with service.customer_lock(identity):
+            customer = await service.customer(identity, token)
+            if customer is None:
+                raise missing_profile()
+            yield customer
+
     mcp: MCPServer[None] = MCPServer(
         "Twiggy Genie",
         token_verifier=TokenVerifier(),
@@ -254,29 +283,32 @@ def create_app(
         query: NonBlank | None = None,
     ) -> Annotated[CallToolResult, CommerceToolOutput[Menu]]:
         """Read a restaurant's menu with catalog prices and listed allergens."""
-        reject_unknown_arguments(ctx, {"restaurant_id", "query"})
-        try:
-            return mcp_result(commerce.get_menu(restaurant_id, query))
-        except CartError as error:
-            return mcp_refusal(error)
+        return mcp_call(lambda: commerce.get_menu(restaurant_id, query), ctx, {"restaurant_id", "query"})
 
-    async def mcp_action[T](action: Callable[[EvaluationCustomer], T]) -> T:
+    async def mcp_action(
+        action: Callable[[EvaluationCustomer], BaseModel],
+        ctx: Context | None = None,
+        allowed: Collection[str] = (),
+    ) -> CallToolResult:
+        if ctx is not None:
+            reject_unknown_arguments(ctx, allowed)
         access_token = get_access_token()
         if not isinstance(access_token, CustomerAccessToken):
             raise ToolError("unauthorized: Supply a valid bearer token.")
+        identity = access_token.evaluation_customer or access_token.owner
         try:
-            if access_token.evaluation_customer is not None:
-                return await run_in_threadpool(action, access_token.evaluation_customer)
-            service = account_service()
-            async with service.customer_lock(access_token.owner):
-                customer = await service.customer(access_token.owner, access_token.token)
-                if customer is None:
-                    raise ToolError("profile_required: Save your profile to start ordering.")
-                return await run_in_threadpool(action, customer)
+            async with locked_customer(
+                identity,
+                access_token.token,
+                missing_profile=lambda: ToolError("profile_required: Save your profile to start ordering."),
+            ) as customer:
+                return mcp_result(await run_in_threadpool(action, customer))
         except (InvalidSession, SupabaseUnavailable) as error:
             raise ToolError("account_unavailable: Verify your session and try again.") from error
         except DatabaseUnavailable as error:
-            raise CartError("storage_unavailable", str(error)) from error
+            return mcp_refusal(CartError("storage_unavailable", str(error)))
+        except CartError as error:
+            return mcp_refusal(error)
 
     @mcp.tool()
     async def search_restaurants(
@@ -291,41 +323,39 @@ def create_app(
         min_spice_level: MinimumSpice | None = None,
     ) -> Annotated[CallToolResult, CommerceToolOutput[SearchResults]]:
         """Find eligible dishes from open restaurants in your city. Ask before substituting alternatives."""
-        reject_unknown_arguments(ctx, RestaurantSearch.model_fields)
-        filters = RestaurantSearch(
-            query=query,
-            cuisine=cuisine,
-            diet=diet,
-            max_price=max_price,
-            min_rating=min_rating,
-            max_eta_minutes=max_eta_minutes,
-            quantity=quantity,
-            min_spice_level=min_spice_level,
+        return await mcp_action(
+            lambda customer: commerce.search_restaurants(
+                customer,
+                RestaurantSearch(
+                    query=query,
+                    cuisine=cuisine,
+                    diet=diet,
+                    max_price=max_price,
+                    min_rating=min_rating,
+                    max_eta_minutes=max_eta_minutes,
+                    quantity=quantity,
+                    min_spice_level=min_spice_level,
+                ),
+            ),
+            ctx,
+            RestaurantSearch.model_fields,
         )
-        try:
-            return mcp_result(await mcp_action(lambda customer: commerce.search_restaurants(customer, filters)))
-        except CartError as error:
-            return mcp_refusal(error)
 
     @mcp.tool()
     async def view_cart() -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Read your cart, including its subtotal in rupees before fees and its revision."""
-        try:
-            return mcp_result(await mcp_action(commerce.view_cart))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(commerce.view_cart)
 
     @mcp.tool()
     async def add_to_cart(
         ctx: Context, dish_id: NonBlank, quantity: AddQuantity = 1
     ) -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Add servings of a catalog dish, subject to your dietary restrictions and budget."""
-        reject_unknown_arguments(ctx, CartAddition.model_fields)
-        try:
-            addition = CartAddition(dish_id=dish_id, quantity=quantity)
-            return mcp_result(await mcp_action(lambda customer: commerce.add_to_cart(customer, addition)))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(
+            lambda customer: commerce.add_to_cart(customer, CartAddition(dish_id=dish_id, quantity=quantity)),
+            ctx,
+            CartAddition.model_fields,
+        )
 
     @mcp.tool()
     async def update_cart(
@@ -335,54 +365,52 @@ def create_app(
         replacement_dish_id: NonBlank | None = None,
     ) -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Set a line's quantity, remove it at zero, or replace it with another dish."""
-        reject_unknown_arguments(ctx, CartEdit.model_fields)
-        edit = CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id)
-        try:
-            return mcp_result(await mcp_action(lambda customer: commerce.update_cart(customer, edit)))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(
+            lambda customer: commerce.update_cart(
+                customer,
+                CartEdit(dish_id=dish_id, quantity=quantity, replacement_dish_id=replacement_dish_id),
+            ),
+            ctx,
+            CartEdit.model_fields,
+        )
 
     @mcp.tool()
     async def preview_order(ctx: Context) -> Annotated[CallToolResult, CommerceToolOutput[OrderPreview]]:
         """Review your cart total and delivery destination before asking for approval."""
-        reject_unknown_arguments(ctx)
-        try:
-            return mcp_result(await mcp_action(commerce.preview_order))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(commerce.preview_order, ctx)
 
     @mcp.tool()
     async def place_order(
         ctx: Context, confirmation_id: NonBlank
     ) -> Annotated[CallToolResult, CommerceToolOutput[Placement]]:
         """Use the reviewed confirmation ID only after the customer explicitly approves it."""
-        reject_unknown_arguments(ctx, PlaceOrderRequest.model_fields)
-        try:
-            return mcp_result(await mcp_action(lambda customer: commerce.place_order(customer, confirmation_id)))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(
+            lambda customer: commerce.place_order(customer, confirmation_id),
+            ctx,
+            PlaceOrderRequest.model_fields,
+        )
 
     @mcp.tool()
     async def track_order(
         ctx: Context, order_id: UUID,
     ) -> Annotated[CallToolResult, CommerceToolOutput[PlacedOrder]]:
         """Read the current delivery status of your order."""
-        reject_unknown_arguments(ctx, {"order_id"})
-        try:
-            return mcp_result(await mcp_action(lambda customer: commerce.track_order(customer, order_id)))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(
+            lambda customer: commerce.track_order(customer, order_id),
+            ctx,
+            {"order_id"},
+        )
 
     @mcp.tool()
     async def cancel_order(
         ctx: Context, order_id: UUID,
     ) -> Annotated[CallToolResult, CommerceToolOutput[PlacedOrder]]:
         """Cancel your order before preparation begins."""
-        reject_unknown_arguments(ctx, {"order_id"})
-        try:
-            return mcp_result(await mcp_action(lambda customer: commerce.cancel_order(customer, order_id)))
-        except CartError as error:
-            return mcp_refusal(error)
+        return await mcp_action(
+            lambda customer: commerce.cancel_order(customer, order_id),
+            ctx,
+            {"order_id"},
+        )
 
     mcp_app = mcp.streamable_http_app(
         json_response=True,
@@ -432,8 +460,11 @@ def create_app(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    async def http_identity(
-        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    def missing_http_profile() -> HTTPException:
+        return HTTPException(status_code=409, detail="Save your profile to start ordering.")
+
+    async def authenticate_bearer(
+        credentials: HTTPAuthorizationCredentials | None,
     ) -> tuple[str, EvaluationCustomer | UUID]:
         token = credentials.credentials if credentials else ""
         identity = await resolve_token(token)
@@ -441,30 +472,19 @@ def create_app(
             raise unauthorized()
         return token, identity
 
-    async def web_customer(owner: UUID, token: str) -> EvaluationCustomer:
-        customer = await account_service().customer(owner, token)
-        if customer is None:
-            raise HTTPException(status_code=409, detail="Save your profile to start ordering.")
-        return customer
-
     async def http_customer(
-        credentials: Annotated[tuple[str, EvaluationCustomer | UUID], Depends(http_identity)],
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> AsyncIterator[EvaluationCustomer]:
-        token, identity = credentials
-        if isinstance(identity, EvaluationCustomer):
-            yield identity
-            return
-        async with account_service().customer_lock(identity):
-            yield await web_customer(identity, token)
+        token, identity = await authenticate_bearer(credentials)
+        async with locked_customer(identity, token, missing_profile=missing_http_profile) as customer:
+            yield customer
 
     async def chat_identity(
-        credentials: Annotated[tuple[str, EvaluationCustomer | UUID], Depends(http_identity)],
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     ) -> tuple[str, EvaluationCustomer]:
-        token, identity = credentials
-        if isinstance(identity, UUID):
-            async with account_service().customer_lock(identity):
-                identity = await web_customer(identity, token)
-        return token, identity
+        token, identity = await authenticate_bearer(credentials)
+        async with locked_customer(identity, token, missing_profile=missing_http_profile) as customer:
+            return token, customer
 
     @app.post("/api/chat")
     async def chat_turn(
@@ -508,11 +528,6 @@ def create_app(
     async def auth_config(response: Response) -> BrowserAuthConfig:
         response.headers["Cache-Control"] = "no-store"
         return account_service().config
-
-    def account_service() -> SupabaseAccounts:
-        if accounts is None:
-            raise HTTPException(status_code=503, detail="Web sign-in is not configured.")
-        return accounts
 
     async def verified_session(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],

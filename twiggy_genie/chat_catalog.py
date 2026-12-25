@@ -4,14 +4,13 @@ import re
 from collections.abc import Sequence
 
 from twiggy_genie.catalog import (
-    KNOWN_ALLERGENS,
     Dish,
     Menu,
     Restaurant,
     SearchResults,
-    expand_allergen,
 )
 from twiggy_genie.chat_intent import DISH_ID
+from twiggy_genie.domain import KNOWN_ALLERGENS, expand_allergen
 
 CATALOG_LABEL = re.compile(r"[\w &'’().,/-]{1,64}")
 CATALOG_INSTRUCTION = re.compile(
