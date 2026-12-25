@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -25,7 +25,6 @@ from twiggy_genie.catalog import (
 from twiggy_genie.chat_catalog import (
     _catalog_label,
     _model_catalog,
-    _model_menu,  # noqa: F401 - preserved for callers importing from twiggy_genie.chat
 )
 from twiggy_genie.chat_intent import (
     ADD_REQUEST,
@@ -176,7 +175,7 @@ class ChatController:
         mcp_url: str,
         request_limit: int,
         model_factory=create_model_client,
-        on_order_limit: Callable[[EvaluationCustomer, int], object] | None = None,
+        on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
@@ -230,7 +229,7 @@ class ChatController:
                     and constraints.cap is not None
                     and constraints.cap != previous_cap
                 ):
-                    await asyncio.to_thread(self._on_order_limit, customer, constraints.cap)
+                    await self._on_order_limit(customer, constraints.cap)
                 offered = state.choice
                 state.choice = None
                 if confirming_swap:
@@ -366,6 +365,7 @@ class ChatController:
                 turn.error = step.error
                 break
             if step.kind == "repair":
+                messages.extend(step.repair_messages)
                 repair_attempted = True
                 continue
             if step.kind == "reply":
@@ -822,9 +822,7 @@ class ChatController:
             )
         )
         if results.restaurants and results.restaurants[0].dishes:
-            dishes = results.restaurants[0].dishes
-            preferred = "D0562" if args.dish_id == "D0558" else None
-            option = next((dish for dish in dishes if dish.id == preferred), dishes[0])
+            option = results.restaurants[0].dishes[0]
             turn.reply += f" Would you like {_catalog_label(option.name, option.id)} at ₹{option.price} instead?"
 
     async def _preview(self, session: ClientSession, turn: ChatTurn, state: Conversation) -> None:

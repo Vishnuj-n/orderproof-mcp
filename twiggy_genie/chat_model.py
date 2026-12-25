@@ -65,6 +65,7 @@ class ModelStep:
     tool: str = ""
     args: BaseModel | None = None
     error: str = ""
+    repair_messages: tuple[ChatCompletionMessageParam, ...] = ()
 
 
 class ModelRunner:
@@ -140,15 +141,15 @@ class ModelRunner:
                     cast(ChatCompletionMessageToolCallParam, item.model_dump(exclude_none=True))
                     for item in calls
                 ]
-                messages.append(
+                repair: list[ChatCompletionMessageParam] = [
                     {
                         "role": "assistant",
                         "content": reply.content,
                         "tool_calls": tool_calls,
                     }
-                )
+                ]
                 for item in calls:
-                    messages.append(
+                    repair.append(
                         {
                             "role": "tool",
                             "tool_call_id": item.id,
@@ -163,7 +164,7 @@ class ModelRunner:
                             ),
                         }
                     )
-                return ModelStep(kind="repair")
+                return ModelStep(kind="repair", repair_messages=tuple(repair))
             return ModelStep(kind="error", error="model_multiple_tool_calls")
         if calls[0].type != "function":
             return ModelStep(kind="error", error="model_unexpected_tool_type")
@@ -182,8 +183,9 @@ class ModelRunner:
                     f"{'.'.join(str(part) for part in err['loc']) or 'arguments'}: {err['msg']}"
                     for err in exc.errors()[:5]
                 )
-                messages.extend(
-                    [
+                return ModelStep(
+                    kind="repair",
+                    repair_messages=(
                         {
                             "role": "assistant",
                             "content": reply.content,
@@ -201,9 +203,8 @@ class ModelRunner:
                                 }
                             ),
                         },
-                    ]
+                    ),
                 )
-                return ModelStep(kind="repair")
             return ModelStep(kind="error", error="model_invalid_tool_args")
         return ModelStep(
             kind="tool",

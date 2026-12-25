@@ -4,6 +4,7 @@ import re
 from collections.abc import Sequence
 
 from twiggy_genie.catalog import (
+    KNOWN_ALLERGENS,
     Dish,
     Menu,
     Restaurant,
@@ -20,7 +21,6 @@ CATALOG_INSTRUCTION = re.compile(
     r"confirmation[_ ]id|authorization|bearer)\b",
     re.IGNORECASE,
 )
-CATALOG_ALLERGENS = {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
 
 
 def _catalog_label(label: str, fallback: str) -> str:
@@ -45,7 +45,7 @@ def _model_menu(restaurant: Restaurant, dishes: Sequence[Dish], limit: int) -> d
                 **dish.model_dump(exclude={"name", "allergens"}),
                 "name": _catalog_label(dish.name, dish.id),
                 "allergens": sorted(
-                    CATALOG_ALLERGENS.intersection(
+                    KNOWN_ALLERGENS.intersection(
                         expanded for tag in dish.allergens for expanded in expand_allergen(tag)
                     )
                 ),

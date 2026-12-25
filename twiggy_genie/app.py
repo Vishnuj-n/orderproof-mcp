@@ -399,12 +399,17 @@ def create_app(
         database = Database(database_url) if database_url else None
         customers = EvaluationCustomers(database)
         commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock, database=database)
+        async def save_order_limit(customer: EvaluationCustomer, limit: int) -> CheckoutSettings:
+            edit = CheckoutSettingsEdit(order_limit=limit)
+            if accounts is None:
+                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
+            async with accounts.customer_lock(customer.id):
+                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
+
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
-            on_order_limit=lambda customer, limit: commerce.update_checkout_settings(
-                customer, CheckoutSettingsEdit(order_limit=limit)
-            ),
+            on_order_limit=save_order_limit,
         )
         accounts = SupabaseAccounts.from_environment(supabase_transport)
         try:
@@ -457,7 +462,8 @@ def create_app(
     ) -> tuple[str, EvaluationCustomer]:
         token, identity = credentials
         if isinstance(identity, UUID):
-            identity = await web_customer(identity, token)
+            async with account_service().customer_lock(identity):
+                identity = await web_customer(identity, token)
         return token, identity
 
     @app.post("/api/chat")
