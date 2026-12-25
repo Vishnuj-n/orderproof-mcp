@@ -4,6 +4,7 @@ import socket
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID
 
 import httpx
@@ -16,6 +17,7 @@ from openai.types.chat import ChatCompletion
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.experiment import APPROVE, DEMO_CUSTARD, PROFILE, run
+from twiggy_genie.intent_eval import run_intents
 from twiggy_genie.mcp_client import connect_mcp
 
 WEB_TOKEN = "eyJ.local-signed-in-customer.test"
@@ -147,7 +149,26 @@ def test_experiment_executes_all_cases_and_demo_using_real_mcp_http(local_chat, 
     assert "confirmation_id" not in output.read_text(encoding="utf-8")
     assert "review_id" not in output.read_text(encoding="utf-8")
     assert "fake-signature" not in output.read_text(encoding="utf-8")
-    assert len(model.requests) == 11
+    assert len(model.requests) == 10
+
+
+def test_intent_dry_run_uses_original_profiles_without_calling_the_model(local_chat, tmp_path):
+    base_url, model, _ = local_chat
+    dataset = Path("data/twiggy_genie_v1/intents.json")
+    output = tmp_path / "intent-report.json"
+
+    report = asyncio.run(run_intents(base_url, dataset, output, count=5, dry_run=True))
+
+    assert report["setup_passes"] == report["verdicts"]["unverified"] == 5
+    assert report["model_requests"] == 0
+    assert not model.requests
+    assert report["task_success_rate"] is None
+    assert report["cases"][0]["steps"][0]["input"]["budget"] == 500
+    assert report["cases"][4]["steps"][0]["input"]["budget"] == 400
+    assert "Paneer Biryani is absent" in report["cases"][4]["catalog_note"]
+    saved = output.read_text(encoding="utf-8")
+    assert '"token":' not in saved
+    assert json.loads(saved) == report
 
 
 def test_signed_in_chat_stream_and_mcp_share_the_pune_cart(local_chat):
@@ -225,7 +246,7 @@ def test_only_exact_approval_of_current_review_can_place_concurrently(local_chat
                 assert "confirmation_id" not in response.text
                 return response.json()
 
-            first = (await chat("Add custard"))["review"]
+            first = (await chat("Add Fruit Custard Special D0562"))["review"]
             denied = await chat("Place without approval", first)
             assert denied["error"] == "model_invalid_tool"
             assert denied["order"] is None
@@ -282,3 +303,38 @@ def test_chat_high_value_review_requires_a_distinct_second_approval(local_chat):
 
     asyncio.run(exercise())
     assert len(model.requests) == 1
+
+
+def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(local_chat):
+    base_url, _, _ = local_chat
+
+    async def exercise():
+        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+            token = (
+                (await http.post("/api/eval/token", json={**PROFILE, "budget": 350}))
+                .raise_for_status().json()["token"]
+            )
+            http.headers["Authorization"] = f"Bearer {token}"
+
+            async def chat(message):
+                return (await http.post("/api/chat", json={"message": message})).raise_for_status().json()
+
+            ambiguous = await chat("something nice")
+            assert ambiguous["cart"]["revision"] == 0
+            assert ambiguous["review"] is None and "?" in ambiguous["reply"]
+            model_guessed = await chat("Pick a meal for me")
+            assert model_guessed["usage"]["requests"] == 1
+            assert model_guessed["cart"]["revision"] == 0 and model_guessed["review"] is None
+            assert not any(tool["name"] == "add_to_cart" for tool in model_guessed["tools"])
+            over_limit = await chat("Add Fruit Custard Special D0562 for two under ₹150")
+            assert over_limit["error"] == "order_limit_exceeded"
+            assert over_limit["cart"]["revision"] == 0
+            allowed = await chat("Add Fruit Custard Special D0562 for two under ₹230")
+            assert allowed["review"]["summary"]["total"] == 200
+            assert allowed["cart"]["items"][0]["quantity"] == 2
+            (await http.patch("/api/cart/items", json={"dish_id": "D0562", "quantity": 3})).raise_for_status()
+            result = await chat("review cart")
+            assert result["review"] is None
+            assert (await http.get("/api/orders")).raise_for_status().json() == []
+
+    asyncio.run(exercise())

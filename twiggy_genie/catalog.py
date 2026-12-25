@@ -12,6 +12,8 @@ RestaurantId = Annotated[str, StringConstraints(pattern=r"^R[0-9]{3}$")]
 MaximumPrice = Annotated[int, Field(ge=0, description="Per-dish price ceiling in rupees")]
 MinimumRating = Annotated[float, Field(ge=0, le=5, description="Restaurant rating floor")]
 MaximumEta = Annotated[int, Field(ge=0, description="Delivery estimate ceiling in minutes")]
+SearchQuantity = Annotated[int, Field(gt=0, description="Servings to fit in the remaining cart budget")]
+MinimumSpice = Annotated[int, Field(ge=0, description="Minimum catalog spice level")]
 
 ALLERGEN_ALIASES = {"eggs": "egg", "peanuts": "peanut", "tree_nuts": "tree_nut"}
 
@@ -59,6 +61,8 @@ class RestaurantSearch(BaseModel):
     max_price: MaximumPrice | None = None
     min_rating: MinimumRating | None = None
     max_eta_minutes: MaximumEta | None = None
+    quantity: SearchQuantity | None = None
+    min_spice_level: MinimumSpice | None = None
 
 
 class DishEstimate(Dish):
@@ -142,6 +146,8 @@ def search_menus(
         restaurant_words = _words(f"{restaurant.id} {restaurant.name} {restaurant.cuisine}")
         matches: list[DishEstimate] = []
         for dish in menu.dishes:
+            if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
+                continue
             if dish.price > max_price or not allows_diet(customer.profile.diet, dish):
                 continue
             if filters.diet is not None and not allows_diet(filters.diet, dish):

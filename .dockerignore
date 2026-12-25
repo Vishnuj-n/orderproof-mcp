@@ -1,0 +1,51 @@
+# Version control and agent configs
+.git/
+.gitignore
+.agents/
+.codex/
+.claude/
+.cursor/
+.vscode/
+.idea/
+skills-lock.json
+
+# Secrets and local state (never bake into image)
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.sqlite*
+*.log
+.azure/
+.aws/
+
+# Python caches and local venv
+.venv/
+.uv-cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+*.egg-info/
+
+# Node caches and build outputs
+web/node_modules/
+web/dist/
+.npm-cache/
+
+# Organizer dataset and local docs/artifacts (mount data at runtime)
+data/
+DETAILS.md
+docs/
+tests/
+supabase/
+round-3-results*.json
+CODING_STANDARDS.md
+GLOSSARY.md
+README.md
+compose.yaml
+Dockerfile
+.dockerignore

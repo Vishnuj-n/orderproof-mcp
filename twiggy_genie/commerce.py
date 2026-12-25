@@ -283,9 +283,12 @@ class Commerce:
     ) -> SearchResults:
         with self._state(customer.id) as state:
             settings = self._current_checkout(customer, state).settings
+            subtotal = state.cart.subtotal
         limit = settings.budget_for(customer)
         if settings.order_limit is not None:
             limit = min(limit, settings.order_limit)
+        if filters.quantity is not None:
+            limit = (limit - subtotal) // filters.quantity
         return search_menus(self._menus, customer, filters, settings.destination, budget_limit=limit)
 
     def view_cart(self, customer: EvaluationCustomer) -> Cart:

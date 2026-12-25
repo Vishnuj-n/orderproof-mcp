@@ -74,8 +74,11 @@ class Customer:
         self.token = token
 
     @classmethod
-    async def create(cls, http: httpx2.AsyncClient, report: Result, *, budget: int = 250):
-        profile = {**PROFILE, "budget": budget}
+    async def create(
+        cls, http: httpx2.AsyncClient, report: Result, *, budget: int = 250, profile: dict | None = None
+    ):
+        if profile is None:
+            profile = {**PROFILE, "budget": budget}
         response = await http.post("/api/eval/token", json=profile)
         report.steps.append(
             {"http": "POST /api/eval/token", "input": profile, "status": response.status_code}

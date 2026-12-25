@@ -36,11 +36,21 @@ uv run --locked uvicorn twiggy_genie.app:app --env-file .env
 
 Open `http://127.0.0.1:8000/`. Create an account, sign in, and save a delivery profile before opening the cart. Chat streams reply text and completed tool outcomes. The order preview shows total, destination, and ETA. Direct Commerce API calls, MCP, and chat use the same cart for a signed-in customer. Run one FastAPI worker to keep chat sessions and profile updates synchronized.
 
+### Run locally with Docker
+
+Build and run the combined FastAPI + React container with Docker Compose:
+
+```powershell
+docker compose up --build
+```
+
+The image builds `web/dist` with Node 22 and installs locked Python dependencies with `uv` into a non-root `python:3.12-slim-bookworm` runtime image. `.env` and `data/twiggy_genie_v1` are excluded by `.dockerignore` and supplied at runtime (read-only bind mount for the catalog). The app binds to `http://127.0.0.1:8000` with one Uvicorn worker (`--workers 1 --proxy-headers`).
+
 To connect Inspector to this account, copy the MCP token from the signed-in header and paste it into Inspector's bearer field. Keep the token private. It can act on that cart until it expires. See the [Pune walkthrough](docs/demo.md#react-and-mcp-inspector) for the two-client checkout rehearsal.
 
 ## Configure the model client
 
-Copy `.env.example` to `.env` if you do not already have one. Set `GEMINI_API_KEY` in `.env` to use Gemini. Gemini is the default when `LLM_PROVIDER` is unset, and `GEMINI_MODEL` can override the SDK setup's default model. To switch to Azure OpenAI, set `LLM_PROVIDER=azure` and fill in `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_BASE_URL` ending in `/openai/v1/`, and `AZURE_OPENAI_DEPLOYMENT` with your deployment name.
+Copy `.env.example` to `.env` if you do not already have one. A single configured API key selects its provider automatically. Set `LLM_PROVIDER=gemini` or `LLM_PROVIDER=azure` to select a provider explicitly when both API keys are configured. Gemini uses `GEMINI_API_KEY` and an optional `GEMINI_MODEL` override. Azure OpenAI uses `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_BASE_URL` ending in `/openai/v1/`, and `AZURE_OPENAI_DEPLOYMENT` with your deployment name.
 
 `twiggy_genie.llm.create_model_client()` returns the async OpenAI SDK client and its model or deployment name for Chat Completions. Environment variables override `.env`. The factory reads settings when called, and client construction makes no model request. The MVP menu service starts independently of the model client.
 
@@ -134,6 +144,20 @@ Cancellation is available until preparation begins, strictly before 60 seconds a
 The response includes the current cart, any created order, and the tool names and outcomes for that turn. Chat review IDs identify the display the customer approved. The server retains the MCP confirmation IDs and never includes them in chat responses or model input. Use Inspector's own preview when testing a stale confirmation.
 
 Model requests are disabled by default. Follow the [ten-case experiment and rehearsal instructions](docs/demo.md#run-the-ten-case-experiment) after obtaining explicit approval for live model usage.
+
+## Evaluate the organizer's sample intents
+
+With the server running locally, dry-run the first 25 entries in the original `intents.json`.
+
+```powershell
+uv run --locked python -m twiggy_genie.intent_eval --dry-run --output data/intent-eval-dry-run.json
+```
+
+The dry run checks that each case gets a fresh identity and that HTTP and MCP agree on its empty cart. It makes zero model calls. For an authorized live run, configure a model on the local server and replace `--dry-run` with `--approved-live-run`. Set the server's model request limit to cover at most four model requests per intent and pace provider requests for the project's active quota. The harness runs cases sequentially and stops issuing chat turns on provider unavailability or quota exhaustion.
+
+The harness preserves the source prompts and profile fields. It uses a ₹500 default budget when the dataset omits one and treats spice levels 3–5 as spicy. It records redacted replies, cart and order state, tool calls, latency, and provider-reported token usage. It exercises approval only for a preview that passes the preceding checks. Review replies marked `needs_review` against the original expectation before publishing a final success rate. Catalog gaps and skipped checks are `unverified`. Live billing cost needs separate provider verification.
+
+The December 25 local Gemini 3.5 Flash-Lite baseline passed 12 of 25 original intents after reply and catalog review. Eleven failed and two were unverified. The dry run passed all 25 setup checks. The live run made 79 provider requests with zero quota errors, averaged 4.48 agent tool calls and 19.61 seconds of chat time per intent, and recorded one constraint violation. Genie changed the cart before clarifying “something nice.” It placed no order for that intent. Both orders that were placed had explicit approval. The latency includes the evaluation launcher's 6.2-second provider pacing. Live billing cost remains unverified.
 
 ## Verify
 

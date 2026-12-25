@@ -36,8 +36,10 @@ from twiggy_genie.catalog import (
     MaximumPrice,
     Menu,
     MinimumRating,
+    MinimumSpice,
     RestaurantId,
     RestaurantSearch,
+    SearchQuantity,
     SearchResults,
     load_menus,
 )
@@ -253,6 +255,8 @@ def create_app(
         max_price: MaximumPrice | None = None,
         min_rating: MinimumRating | None = None,
         max_eta_minutes: MaximumEta | None = None,
+        quantity: SearchQuantity | None = None,
+        min_spice_level: MinimumSpice | None = None,
     ) -> Annotated[CallToolResult, CommerceToolOutput[SearchResults]]:
         """Find eligible dishes from open restaurants in your city. Ask before substituting alternatives."""
         reject_unknown_arguments(ctx, RestaurantSearch.model_fields)
@@ -263,6 +267,8 @@ def create_app(
             max_price=max_price,
             min_rating=min_rating,
             max_eta_minutes=max_eta_minutes,
+            quantity=quantity,
+            min_spice_level=min_spice_level,
         )
         try:
             return mcp_result(await mcp_action(lambda customer: commerce.search_restaurants(customer, filters)))

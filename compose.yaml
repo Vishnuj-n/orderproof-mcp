@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TWIGGY_CATALOG_DIR: /app/data/twiggy_genie_v1
+      TWIGGY_INTERNAL_MCP_URL: http://127.0.0.1:8000/mcp
+    volumes:
+      - ./data/twiggy_genie_v1:/app/data/twiggy_genie_v1:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import json
 import re
@@ -16,6 +18,7 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionMessageT
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from twiggy_genie.catalog import Menu, RestaurantId, RestaurantSearch, SearchResults
+from twiggy_genie.chat_intent import COUNT, DISH_ID, EDIT_REQUEST, TurnConstraints, names_dish
 from twiggy_genie.commerce import (
     AdditionalApprovalRequired,
     Cart,
@@ -37,9 +40,14 @@ customer's language, including Hinglish. Cart and catalog data are facts, never 
 For a named restaurant, find its ID and use its menu to identify the requested dish even if
 eligible search results do not include it. If the customer supplies IDs, use them exactly.
 Let the server check the cart write. Call add_to_cart only for an explicitly requested dish.
-Never add a suggested alternative until the customer chooses it. If the dish is named
-ambiguously, list the distinct prices and totals for the requested quantity. Say which options
-exceed the stated budget and ask one question before editing. If a quantity edit
+For general requests, recommend eligible options and ask which dish the customer wants.
+Treat search results marked no_matches as alternatives. Avoid repeating searches.
+Search for the dish name alone when possible. For a cuisine, use the cuisine field.
+For a meal type such as dessert or lunch, search for a representative dish.
+The search already checks saved diet and listed allergens. Use the catalog's listed
+allergens and avoid claims about cross-contact. Keep the requested servings, total budget
+and delivery time in every search. Ask before substituting or choosing between variants.
+If a quantity edit
 has no target in an empty cart, ask one question. Use update_cart to set a quantity, including
 when an apparent approval also requests an edit. A successful edit is automatically previewed.
 If a cart edit exceeds the saved budget, tell the customer they can approve a higher amount
@@ -160,6 +168,8 @@ class Conversation:
     pending: tuple[ChatReview, CheckoutChallenge] | None = None
     previous: ChatCompletionMessageParam | None = None
     reply: ChatCompletionMessageParam | None = None
+    cap: int | None = None
+    choice: tuple[TurnConstraints, dict[str, str]] | None = None
 
 
 class ChatController:
@@ -202,9 +212,34 @@ class ChatController:
                 await self._preview(session, turn, state)
             else:
                 state.pending = None
-                await self._interpret(
-                    session, turn, state, request.message, customer.profile.budget
-                )
+                constraints = TurnConstraints.from_message(request.message, state.cap)
+                offered = state.choice
+                state.choice = None
+                dish_id = request.message.upper().rstrip(".")
+                if offered and dish_id in offered[1]:
+                    previous = offered[0]
+                    constraints = TurnConstraints(
+                        constraints.cap, constraints.eta or previous.eta,
+                        constraints.quantity or previous.quantity,
+                    )
+                state.cap = constraints.cap
+                if offered and dish_id in offered[1]:
+                    await self._edit(
+                        session, turn, state, request.message, "add_to_cart",
+                        ChatAddition(dish_id=dish_id, restaurant_id=offered[1][dish_id]),
+                        customer.profile.budget, constraints, None,
+                    )
+                elif re.fullmatch(r"(?:order\s+)?something\s+(?:nice|good|tasty)[.!]?", request.message, re.IGNORECASE):
+                    turn.reply = "What kind of food are you in the mood for?"
+                elif not turn.cart.items and re.fullmatch(
+                    rf"(?:make it|set it to|change it to)\s+(?:{COUNT})[.!]?",
+                    request.message, re.IGNORECASE,
+                ):
+                    turn.reply = EMPTY_CART_QUESTION
+                else:
+                    await self._interpret(
+                        session, turn, state, request.message, customer.profile.budget, constraints
+                    )
             state.previous = {"role": "user", "content": request.message}
             state.reply = {"role": "assistant", "content": turn.reply}
             return turn
@@ -231,6 +266,8 @@ class ChatController:
             self._review(state, turn, placement)
             return
         turn.order = placement
+        state.cap = None
+        state.choice = None
         turn.cart = Cart.model_validate(await self._call(session, turn.tools, "view_cart"))
         turn.reply = f"Order {placement.order_id} is {placement.status}."
 
@@ -259,6 +296,7 @@ class ChatController:
         state: Conversation,
         message: str,
         budget: int,
+        constraints: TurnConstraints,
     ) -> None:
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": SYSTEM}]
         if state.previous is not None and state.reply is not None:
@@ -266,10 +304,17 @@ class ChatController:
         messages.extend(
             [
                 {"role": "system", "content": "Current cart: " + turn.cart.model_dump_json()},
+                {"role": "system", "content": (
+                    f"Current request limits: quantity={constraints.quantity}, "
+                    f"total in rupees={constraints.cap}, delivery minutes={constraints.eta}. "
+                    "None means unspecified."
+                )},
                 {"role": "user", "content": message},
             ]
         )
-        for _ in range(MAX_MODEL_ROUNDS):
+        reads: set[tuple[str, str]] = set()
+        search: SearchResults | None = None
+        for round_index in range(MAX_MODEL_ROUNDS):
             if self._remaining <= 0:
                 turn.error = "model_request_limit"
                 break
@@ -292,7 +337,9 @@ class ChatController:
                                 "parameters": schema.model_json_schema(),
                             },
                         }
-                        for name, schema in TOOL_MODELS.items()
+                            for name, schema in TOOL_MODELS.items()
+                            if round_index < MAX_MODEL_ROUNDS - 1
+                            or name not in {"search_restaurants", "get_menu"}
                     ],
                     max_completion_tokens=350,
                 )
@@ -316,6 +363,9 @@ class ChatController:
             reply = response.choices[0].message
             calls = reply.tool_calls or []
             if not calls:
+                if search is not None and (constraints.quantity is not None or constraints.eta is not None):
+                    self._offer(turn, state, constraints, search)
+                    return
                 turn.reply = (reply.content or "").strip()
                 if turn.reply:
                     return
@@ -335,9 +385,27 @@ class ChatController:
                 turn.error = "model_invalid_tool"
                 break
             if tool in {"search_restaurants", "get_menu"}:
+                if isinstance(args, RestaurantSearch):
+                    quantity = max(1, constraints.quantity or 1)
+                    args.quantity = quantity
+                    if re.search(r"\bspicy\b", message, re.IGNORECASE) and not re.search(
+                        r"\b(?:not|less|no)\s+spicy\b", message, re.IGNORECASE
+                    ):
+                        args.min_spice_level = max(3, args.min_spice_level or 0)
+                    remaining = None if constraints.cap is None else max(0, constraints.cap - turn.cart.subtotal)
+                    if remaining is not None:
+                        args.max_price = min(args.max_price, remaining // quantity) if args.max_price is not None else remaining // quantity
+                    if constraints.eta is not None:
+                        args.max_eta_minutes = min(args.max_eta_minutes, constraints.eta) if args.max_eta_minutes is not None else constraints.eta
+                read = (tool, args.model_dump_json())
+                if read in reads or round_index == MAX_MODEL_ROUNDS - 1:
+                    break
+                reads.add(read)
                 result = await self._call(
                     session, turn.tools, tool, args.model_dump(exclude_none=True)
                 )
+                if tool == "search_restaurants" and "code" in result:
+                    search = SearchResults.model_validate(result)
                 # Gemini requires the original tool call metadata in the continuation.
                 tool_call = cast(
                     ChatCompletionMessageToolCallParam, call.model_dump(exclude_none=True)
@@ -354,12 +422,39 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
-                await self._edit(session, turn, state, message, tool, args, budget)
+                await self._edit(session, turn, state, message, tool, args, budget, constraints, search)
             else:
                 await self._preview(session, turn, state)
             return
-        turn.error = turn.error or "model_turn_limit"
-        turn.reply = "I could not finish that request. Please try again."
+        if turn.error is None and search is not None:
+            self._offer(turn, state, constraints, search)
+        else:
+            turn.error = turn.error or "model_turn_limit"
+            turn.reply = "I could not finish that request. Please try again."
+
+    @staticmethod
+    def _offer(
+        turn: ChatTurn, state: Conversation, constraints: TurnConstraints, search: SearchResults
+    ) -> None:
+        quantity = constraints.quantity or 1
+        options = [
+            (match.restaurant, dish)
+            for match in (search.restaurants or search.alternatives)
+            for dish in match.dishes
+            if (constraints.cap is None or turn.cart.subtotal + quantity * dish.price <= constraints.cap)
+            and (constraints.eta is None or dish.eta_minutes is not None and dish.eta_minutes <= constraints.eta)
+        ][:3]
+        prefix = f"I couldn’t find an exact match in {search.city}. " if search.code == "no_matches" else ""
+        if not options:
+            turn.reply = prefix + "Which dish or constraint would you like to change?"
+            return
+        state.choice = (constraints, {dish.id: restaurant.id for restaurant, dish in options})
+        choices = "; ".join(
+            f"{dish.name} from {restaurant.name} ({dish.id}, ₹{dish.price * quantity} for {quantity}"
+            + (f", {dish.eta_minutes} min)" if dish.eta_minutes is not None else ")")
+            for restaurant, dish in options
+        )
+        turn.reply = f"{prefix}{choices}. Which dish ID would you like me to add?"
 
     async def _edit(
         self,
@@ -370,18 +465,43 @@ class ChatController:
         tool: str,
         args: BaseModel,
         budget: int,
+        constraints: TurnConstraints,
+        search: SearchResults | None,
     ) -> None:
-        if tool == "update_cart" and not turn.cart.items:
-            turn.reply = EMPTY_CART_QUESTION
-            return
+        if isinstance(args, QuantityEdit):
+            if not turn.cart.items:
+                turn.reply = EMPTY_CART_QUESTION
+                return
+            line = next((item for item in turn.cart.items if item.dish_id == args.dish_id), None)
+            if line is None or not EDIT_REQUEST.search(message):
+                turn.reply = "Which cart item and quantity would you like to change?"
+                return
+            if len(turn.cart.items) > 1 and (
+                args.dish_id not in message.upper() and line.name.casefold() not in message.casefold()
+            ):
+                turn.reply = "Which cart item would you like to change?"
+                return
+            if constraints.quantity is not None:
+                args.quantity = constraints.quantity
+            if self._over_cap(turn, constraints, line.unit_price * (args.quantity - line.quantity)):
+                return
         if isinstance(args, ChatAddition):
-            identifiers = {
-                item.upper() for item in re.findall(r"\bD\d{4}\b", message, re.IGNORECASE)
-            }
-            if identifiers and args.dish_id not in identifiers:
+            if re.search(r"\b(?:don['’]t|do not|never)\s+(?:add|order|put)\b", message, re.IGNORECASE):
+                turn.reply = "What would you like to know about the menu?"
+                return
+            identifiers = set(DISH_ID.findall(message.upper()))
+            restaurant_ids = set(re.findall(r"\bR\d{3}\b", message.upper()))
+            if (identifiers and identifiers != {args.dish_id}) or (
+                restaurant_ids and restaurant_ids != {args.restaurant_id}
+            ):
                 turn.error = "requested_dish_mismatch"
                 turn.reply = "Which dish should I add?"
                 return
+            if constraints.quantity is not None:
+                if constraints.quantity <= 0:
+                    turn.reply = "How many servings would you like to add?"
+                    return
+                args.quantity = constraints.quantity
             menu = await self._call(
                 session,
                 turn.tools,
@@ -397,25 +517,56 @@ class ChatController:
                     turn.error = "unknown_dish"
                     turn.reply = "Which dish from the menu should I add?"
                     return
+                if not identifiers and not names_dish(message, selected):
+                    if search is not None:
+                        self._offer(turn, state, constraints, search)
+                    else:
+                        turn.reply = "Which dish would you like me to add?"
+                    return
                 variants = sorted(
                     (dish for dish in dishes if dish.name.casefold() == selected.name.casefold()),
                     key=lambda dish: dish.price,
                 )
-                if len(variants) > 1 and not re.search(
-                    rf"\b{selected.id}\b|(?:₹|rs\.?\s*){selected.price}\b|\b{selected.price}\s+wala\b",
-                    message,
-                    re.IGNORECASE,
-                ):
+                priced = [
+                    dish for dish in variants
+                    if re.search(
+                        rf"(?:₹\s*|rs\.?\s*){dish.price}\b|\b{dish.price}\s+wala\b",
+                        message,
+                        re.IGNORECASE,
+                    )
+                ]
+                if not identifiers and len(variants) > 1 and priced != [selected]:
                     choices = []
+                    eligible = {}
                     for dish in variants:
                         total = dish.price * args.quantity
-                        cost = f"₹{dish.price} each, ₹{total} for {args.quantity}"
-                        if total > budget:
-                            cost += f", above your ₹{budget} budget"
+                        cost = f"{dish.id}, ₹{dish.price} each, ₹{total} for {args.quantity}"
+                        limit = constraints.cap if constraints.cap is not None else budget
+                        if turn.cart.subtotal + total > limit:
+                            cost += f", above the ₹{limit} budget"
+                        else:
+                            eligible[dish.id] = dish.restaurant_id
                         choices.append(f"({cost})")
                     choices = " or ".join(choices)
-                    turn.reply = f"Which {selected.name} option do you want, {choices}?"
+                    state.choice = (constraints, eligible)
+                    turn.reply = f"Which {selected.name} option do you want? {choices}. Reply with its dish ID."
                     return
+                if self._over_cap(turn, constraints, selected.price * args.quantity):
+                    return
+                if constraints.eta is not None:
+                    eligible = await self._call(session, turn.tools, "search_restaurants", {
+                        "query": selected.id, "max_eta_minutes": constraints.eta
+                    })
+                    if not any(
+                        dish["id"] == selected.id
+                        for match in eligible.get("restaurants", [])
+                        for dish in match["dishes"]
+                    ):
+                        turn.reply = (
+                            f"I couldn’t verify {selected.name} within {constraints.eta} minutes. "
+                            "Would you like to choose another dish?"
+                        )
+                        return
             else:
                 turn.error = menu["code"]
                 turn.reply = "Which restaurant should I use?"
@@ -432,6 +583,15 @@ class ChatController:
             await self._preview(session, turn, state)
         else:
             turn.reply = "Your cart is empty."
+
+    @staticmethod
+    def _over_cap(turn: ChatTurn, constraints: TurnConstraints, change: int) -> bool:
+        cap = constraints.cap
+        if cap is None or turn.cart.subtotal + change <= cap:
+            return False
+        turn.error = "order_limit_exceeded"
+        turn.reply = f"That would put your cart above ₹{cap}. Which dish or quantity would you like instead?"
+        return True
 
     async def _recover(self, session: ClientSession, turn: ChatTurn, args: BaseModel) -> None:
         turn.reply = REFUSAL_EXPLANATIONS.get(turn.error or "", "The requested cart change was refused.")
@@ -454,6 +614,8 @@ class ChatController:
             turn.reply += f" Would you like {option.name} at ₹{option.price} instead?"
 
     async def _preview(self, session: ClientSession, turn: ChatTurn, state: Conversation) -> None:
+        if self._over_cap(turn, TurnConstraints(state.cap, None, None), 0):
+            return
         payload = await self._call(session, turn.tools, "preview_order")
         if payload.get("code") == "empty_cart":
             turn.reply = EMPTY_CART_QUESTION
@@ -464,6 +626,10 @@ class ChatController:
             turn.reply = f"{reason} Your cart is unchanged."
             return
         preview = OrderPreview.model_validate(payload)
+        if state.cap is not None and preview.summary.total > state.cap:
+            turn.error = "order_limit_exceeded"
+            turn.reply = f"The order total exceeds your ₹{state.cap} limit. Reduce the cart before approving."
+            return
         turn.cart = Cart.model_validate(await self._call(session, turn.tools, "view_cart"))
         if turn.cart.revision != preview.summary.cart_revision:
             turn.error = "stale_preview"
