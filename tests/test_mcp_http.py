@@ -548,7 +548,7 @@ def test_mcp_requires_a_valid_bearer(base_url: str, authorization: str | None) -
     assert response.headers["WWW-Authenticate"].startswith("Bearer")
 
 
-@pytest.mark.parametrize("allergen", ["peanut", " Peanuts "])
+@pytest.mark.parametrize("allergen", ["peanut", " Peanuts ", "Ground-Nuts"])
 def test_commerce_rejects_dietary_conflicts_without_changing_cart(
     base_url: str, allergen: str
 ) -> None:
@@ -566,6 +566,47 @@ def test_commerce_rejects_dietary_conflicts_without_changing_cart(
         assert cart["restaurant_id"] == "R023"
         assert cart["subtotal"] == 100
         assert cart["items"][0]["quantity"] == 1
+
+
+@pytest.mark.parametrize(
+    ("diet", "allergens", "blocked_dish", "allowed_dish", "code"),
+    [
+        ("veg", ["groundnut"], "D0558", "D0562", "allergen_conflict"),
+        ("veg", ["milk"], "D0562", "D0558", "allergen_conflict"),
+        ("veg", [], "D0556", "D0562", "diet_conflict"),
+        ("jain", [], "D0569", "D0562", "diet_conflict"),
+        ("eggetarian", [], "D0258", "D0252", "diet_conflict"),
+    ],
+)
+def test_direct_mcp_enforces_profile_restrictions(
+    base_url: str, diet: str, allergens: list[str], blocked_dish: str, allowed_dish: str, code: str
+) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http, diet=diet, allergens=allergens)
+
+    async def check_client() -> None:
+        async with mcp_client(base_url, token) as client:
+            initial = (await client.call_tool("view_cart")).structured_content
+            search = await client.call_tool("search_restaurants", {"query": blocked_dish})
+            assert search.structured_content["restaurants"] == []
+
+            blocked = await client.call_tool("add_to_cart", {"dish_id": blocked_dish})
+            assert blocked.is_error
+            assert blocked.structured_content["code"] == code
+            assert (await client.call_tool("view_cart")).structured_content == initial
+
+            allowed = await client.call_tool("add_to_cart", {"dish_id": allowed_dish})
+            assert not allowed.is_error
+            swap = await client.call_tool(
+                "update_cart", {
+                    "dish_id": allowed_dish, "quantity": 1, "replacement_dish_id": blocked_dish
+                }
+            )
+            assert swap.is_error
+            assert swap.structured_content["code"] == code
+            assert (await client.call_tool("view_cart")).structured_content == allowed.structured_content
+
+    asyncio.run(check_client())
 
 
 def test_mcp_edits_only_the_callers_cart_and_shares_it_with_commerce(base_url: str) -> None:

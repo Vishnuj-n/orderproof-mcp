@@ -1,6 +1,6 @@
 from collections import defaultdict
 from pathlib import Path
-from re import findall
+from re import findall, split
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
@@ -15,7 +15,25 @@ MaximumEta = Annotated[int, Field(ge=0, description="Delivery estimate ceiling i
 SearchQuantity = Annotated[int, Field(gt=0, description="Servings to fit in the remaining cart budget")]
 MinimumSpice = Annotated[int, Field(ge=0, description="Minimum catalog spice level")]
 
-ALLERGEN_ALIASES = {"eggs": "egg", "peanuts": "peanut", "tree_nuts": "tree_nut"}
+ALLERGEN_ALIASES = {
+    "eggs": "egg",
+    "peanuts": "peanut",
+    "groundnut": "peanut",
+    "groundnuts": "peanut",
+    "ground_nut": "peanut",
+    "ground_nuts": "peanut",
+    "tree_nuts": "tree_nut",
+    "milk": "dairy",
+    "milk_products": "dairy",
+    "dairy_products": "dairy",
+    "cow_milk": "dairy",
+    "cow's_milk": "dairy",
+    "casein": "dairy",
+    "whey": "dairy",
+    "soya": "soy",
+    "soybean": "soy",
+    "soybeans": "soy",
+}
 
 
 class Restaurant(BaseModel):
@@ -109,7 +127,7 @@ def allows_diet(diet: Diet, dish: Dish) -> bool:
 
 
 def canonical_allergen(tag: str) -> str:
-    normalized = tag.strip().casefold().replace("-", "_").replace(" ", "_")
+    normalized = "_".join(split(r"[\s_-]+", tag.strip().casefold()))
     return ALLERGEN_ALIASES.get(normalized, normalized)
 
 
