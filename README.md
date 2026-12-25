@@ -12,7 +12,7 @@ Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and support
 | Chat controller & catalog injection defense (`/api/chat`, `/api/chat/stream`) | Implemented & tested locally | Covered by `tests/test_chat.py` and `tests/test_chat_catalog_safety.py` |
 | React UI & Supabase Auth / Profiles | Implemented & tested locally | Covered by `tests/test_web_account.py` with configured/mocked transport |
 | PostgreSQL persistence (`TWIGGY_DATABASE_URL`) | Implemented | Restart regression gated on `TWIGGY_TEST_DATABASE_URL` (`survive_restart`) |
-| Docker & GHCR workflow | Configured in repo | `Dockerfile`, `docker-compose.yml`, `.github/workflows/ghcr-publish.yml` |
+| Docker & GHCR workflow | Configured in repo | [`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml), [`.github/workflows/ghcr-publish.yml`](.github/workflows/ghcr-publish.yml) |
 | Hosted Azure deployment | Not verified in repo | Hosting config is present in `app.py`, but live Azure deployment is unverified |
 
 ## Evaluator login and tokens
