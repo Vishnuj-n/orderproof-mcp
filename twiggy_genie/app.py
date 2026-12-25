@@ -242,7 +242,7 @@ def create_app(
         except (InvalidSession, SupabaseUnavailable) as error:
             raise ToolError("account_unavailable: Verify your session and try again.") from error
         except DatabaseUnavailable as error:
-            raise ToolError("storage_unavailable: Commerce storage is unavailable. Try again shortly.") from error
+            raise CartError("storage_unavailable", str(error)) from error
 
     @mcp.tool()
     async def search_restaurants(
@@ -253,7 +253,7 @@ def create_app(
         max_price: MaximumPrice | None = None,
         min_rating: MinimumRating | None = None,
         max_eta_minutes: MaximumEta | None = None,
-    ) -> SearchResults:
+    ) -> Annotated[CallToolResult, CommerceToolOutput[SearchResults]]:
         """Find eligible dishes from open restaurants in your city. Ask before substituting alternatives."""
         reject_unknown_arguments(ctx, RestaurantSearch.model_fields)
         filters = RestaurantSearch(
@@ -264,12 +264,18 @@ def create_app(
             min_rating=min_rating,
             max_eta_minutes=max_eta_minutes,
         )
-        return await mcp_action(lambda customer: commerce.search_restaurants(customer, filters))
+        try:
+            return mcp_result(await mcp_action(lambda customer: commerce.search_restaurants(customer, filters)))
+        except CartError as error:
+            return mcp_refusal(error)
 
     @mcp.tool()
-    async def view_cart() -> Cart:
+    async def view_cart() -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Read your cart, including its subtotal in rupees before fees and its revision."""
-        return await mcp_action(commerce.view_cart)
+        try:
+            return mcp_result(await mcp_action(commerce.view_cart))
+        except CartError as error:
+            return mcp_refusal(error)
 
     @mcp.tool()
     async def add_to_cart(
@@ -443,8 +449,9 @@ def create_app(
         return JSONResponse(status_code=503, content={"detail": "Account service is unavailable."})
 
     @app.exception_handler(DatabaseUnavailable)
-    async def storage_unavailable(_: Request, __: DatabaseUnavailable) -> JSONResponse:
-        return JSONResponse(status_code=503, content={"detail": "Commerce storage is unavailable."})
+    async def storage_unavailable(_: Request, error: DatabaseUnavailable) -> JSONResponse:
+        refusal = CommerceRefusal(code="storage_unavailable", message=str(error))
+        return JSONResponse(status_code=503, content={"detail": refusal.model_dump()})
 
     @app.get("/api/auth/config")
     async def auth_config(response: Response) -> BrowserAuthConfig:
@@ -484,11 +491,11 @@ def create_app(
         service, owner, token = session
         async with service.customer_lock(owner):
             previous = await service.profile(owner, token)
+            if previous != profile:
+                await run_in_threadpool(commerce.profile_changed, profile.customer(owner))
             saved = await service.profile(owner, token, profile)
             if saved is None:
                 raise SupabaseUnavailable
-            if previous != saved:
-                await run_in_threadpool(commerce.profile_changed, saved.customer(owner))
         return saved
 
     @app.exception_handler(CartError)

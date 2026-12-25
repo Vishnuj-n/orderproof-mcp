@@ -1,13 +1,21 @@
 import json
+from os import environ
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from twiggy_genie.app import create_app
 
 
-def test_verified_accounts_reopen_only_their_own_saved_profiles(monkeypatch):
+@pytest.mark.parametrize("persistent", [False, True], ids=["in-memory", "postgresql"])
+def test_verified_accounts_reopen_only_their_own_saved_profiles(monkeypatch, persistent):
+    if persistent:
+        database_url = environ.get("TWIGGY_TEST_DATABASE_URL")
+        if not database_url:
+            pytest.skip("Set TWIGGY_TEST_DATABASE_URL to run with PostgreSQL.")
+        monkeypatch.setenv("TWIGGY_DATABASE_URL", database_url)
     alice, bob = str(uuid4()), str(uuid4())
     credentials = {"alice-first": alice, "alice-new": alice, "bob": bob}
     profiles = {}
@@ -59,9 +67,11 @@ def test_verified_accounts_reopen_only_their_own_saved_profiles(monkeypatch):
         assert added.status_code == 200
         assert client.get("/api/cart", headers=bob_headers).json()["items"] == []
         limit = client.patch(
-            "/api/checkout/settings", headers=alice_headers, json={"order_limit": 250}
+            "/api/checkout/settings", headers=alice_headers,
+            json={"order_limit": 250, "approved_budget": 350},
         )
         assert limit.status_code == 200
+        assert limit.json()["approved_budget"] == 350
         previous = client.post("/api/orders/preview", headers=alice_headers).json()
         assert previous["summary"]["destination"] == profile["address"]
 
@@ -83,6 +93,7 @@ def test_verified_accounts_reopen_only_their_own_saved_profiles(monkeypatch):
         second = client.get("/api/cart/status", headers=alice_headers).json()
         assert second["checkout_revision"] > previous["summary"]["checkout_revision"]
         assert second["checkout"]["destination"] == profile["address"]
+        assert second["checkout"]["approved_budget"] is None
 
         other_address = {**profile, "address": "Shaniwar Wada, Pune"}
         assert (

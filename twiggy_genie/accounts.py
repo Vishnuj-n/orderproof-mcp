@@ -15,7 +15,8 @@ class CustomerProfile(EvaluationProfile):
     budget: int = Field(ge=0, le=9_007_199_254_740_991, strict=True)
 
     def customer(self, owner: UUID) -> EvaluationCustomer:
-        return EvaluationCustomer(owner, self, self.address or DEMO_ADDRESSES[self.city])
+        profile = EvaluationProfile.model_validate(self.model_dump())
+        return EvaluationCustomer(owner, profile, self.address or DEMO_ADDRESSES[self.city])
 
 
 class SavedProfile(CustomerProfile):

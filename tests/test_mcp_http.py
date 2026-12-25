@@ -120,9 +120,15 @@ def test_budget_approval_applies_to_one_order_and_preserves_order_limit(base_url
         http.post("/api/orders", json=approval).raise_for_status()
 
         assert asyncio.run(add(2))["code"] == "budget_exceeded"
+        assert http.get("/api/cart").raise_for_status().json()["items"] == []
+        assert len(http.get("/api/orders").raise_for_status().json()) == 1
         checkout = http.get("/api/cart/status").raise_for_status().json()["checkout"]
         assert checkout["approved_budget"] is None
         assert checkout["order_limit"] == 200
+        stale_edit = http.patch("/api/checkout/settings", json={
+            "approved_budget": 300, "expected_cart_revision": cart["revision"],
+        })
+        assert stale_edit.json()["detail"]["code"] == "cart_changed"
 
 
 def test_cart_and_single_use_approval_survive_restart(monkeypatch: pytest.MonkeyPatch) -> None:

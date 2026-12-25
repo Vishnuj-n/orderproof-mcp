@@ -89,6 +89,7 @@ class CheckoutSettingsEdit(BaseModel):
     destination: NonBlank | None = None
     order_limit: OrderLimit | None = None
     approved_budget: OrderLimit | None = None
+    expected_cart_revision: Annotated[int, Field(strict=True, ge=0)] | None = None
 
     @field_validator("destination")
     @classmethod
@@ -120,6 +121,13 @@ class CheckoutState:
     settings: CheckoutSettings
     revision: int = 0
     destination_overridden: bool = False
+    budget_approved_for: EvaluationProfile | None = None
+
+    def clear_budget_approval(self) -> "CheckoutState":
+        return replace(
+            self, settings=self.settings.model_copy(update={"approved_budget": None}),
+            revision=self.revision + 1, budget_approved_for=None,
+        )
 
 
 class OrderSummary(BaseModel):
@@ -132,6 +140,7 @@ class OrderSummary(BaseModel):
     total: int
     destination: str
     eta_minutes: int | None = None
+    approved_budget: int | None = None
     order_limit: int | None
 
     @property
@@ -294,11 +303,7 @@ class Commerce:
     def profile_changed(self, customer: EvaluationCustomer) -> None:
         with self._state(customer.id, write=True) as state:
             checkout = self._current_checkout(customer, state)
-            state.checkout = replace(
-                checkout,
-                settings=checkout.settings.model_copy(update={"approved_budget": None}),
-                revision=checkout.revision + 1,
-            )
+            state.checkout = checkout.clear_budget_approval()
 
     def add_to_cart(self, customer: EvaluationCustomer, addition: CartAddition) -> Cart:
         with self._state(customer.id, write=True) as state:
@@ -337,7 +342,9 @@ class Commerce:
     ) -> CheckoutSettings:
         with self._state(customer.id, write=True) as state:
             current = self._current_checkout(customer, state)
-            changes = edit.model_dump(exclude_unset=True)
+            if edit.expected_cart_revision is not None and edit.expected_cart_revision != state.cart.revision:
+                raise CartError("cart_changed", "Review your current cart before changing its budget.")
+            changes = edit.model_dump(exclude_unset=True, exclude={"expected_cart_revision"})
             if edit.approved_budget is not None and edit.approved_budget <= customer.profile.budget:
                 raise CartError("invalid_budget_approval", "Enter an amount above your saved budget.")
             settings = current.settings.model_copy(update=changes)
@@ -345,7 +352,10 @@ class Commerce:
             if "destination" in changes:
                 overridden = settings.destination != customer.address
             if settings != current.settings or overridden != current.destination_overridden:
-                state.checkout = CheckoutState(settings, current.revision + 1, overridden)
+                state.checkout = CheckoutState(
+                    settings, current.revision + 1, overridden,
+                    customer.profile if settings.approved_budget is not None else None,
+                )
             return settings
 
     def preview_order(self, customer: EvaluationCustomer) -> OrderPreview:
@@ -415,11 +425,7 @@ class Commerce:
             state.orders[order.order_id] = Delivery(order, self._delivery_clock())
             state.cart = Cart(revision=cart.revision + 1)
             if checkout.settings.approved_budget is not None:
-                state.checkout = replace(
-                    checkout,
-                    settings=checkout.settings.model_copy(update={"approved_budget": None}),
-                    revision=checkout.revision + 1,
-                )
+                state.checkout = checkout.clear_budget_approval()
             confirmation.state = "used"
             return Placement(result=order)
 
@@ -473,6 +479,8 @@ class Commerce:
         current = state.checkout
         if current is None:
             return CheckoutState(CheckoutSettings(destination=customer.address))
+        if current.settings.approved_budget is not None and current.budget_approved_for != customer.profile:
+            current = current.clear_budget_approval()
         if not current.destination_overridden and current.settings.destination != customer.address:
             return replace(current, settings=current.settings.model_copy(update={"destination": customer.address}))
         return current
@@ -504,6 +512,7 @@ class Commerce:
             destination=settings.destination,
             eta_minutes=prep_minutes + travel if travel is not None else None,
             order_limit=settings.order_limit,
+            approved_budget=settings.approved_budget,
         )
 
     @staticmethod

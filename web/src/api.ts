@@ -28,6 +28,7 @@ export type Review = {
   summary: {
     destination: string; eta_minutes: number | null; total: number
     cart_revision: number; checkout_revision: number
+    order_limit: number | null; approved_budget: number | null
   }
 }
 export type Order = { order_id: string; status: string; summary: Review['summary'] }

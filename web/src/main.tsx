@@ -105,6 +105,7 @@ function Ordering({ client, profile, onProfile }: {
   const [trace, setTrace] = useState<Trace[]>([])
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
+  const [savingBudget, setSavingBudget] = useState(false)
   const [streamedReply, setStreamedReply] = useState('')
   const [error, setError] = useState('')
   const [cartError, setCartError] = useState('')
@@ -176,21 +177,19 @@ function Ordering({ client, profile, onProfile }: {
       setCartError('')
       setReview(turn.review)
       if (turn.review) {
-        const { destination, checkout_revision } = turn.review.summary
-        setCheckout(previous => ({
-          checkout: {
-            destination, order_limit: previous?.checkout.order_limit ?? null,
-            approved_budget: previous?.checkout.approved_budget ?? null,
-          },
-          checkout_revision,
-        }))
+        const { destination, order_limit, approved_budget, checkout_revision } = turn.review.summary
+        setCheckout({ checkout: { destination, order_limit, approved_budget }, checkout_revision })
       }
       if (clearDraft) setDraft(current => current.trim() === message ? '' : current)
       if (turn.order) {
         setOrder(turn.order)
-        setCheckout(previous => previous && {
-          ...previous, checkout: { ...previous.checkout, approved_budget: null },
-        })
+        const { cart: updated, ...settings }: CartStatus = await (
+          await api(client, '/api/cart/status', { signal: abort.signal })
+        ).json()
+        if (!abort.signal.aborted) {
+          setCart(updated)
+          setCheckout(settings)
+        }
       }
       if (turn.error === 'stale_preview') setError('The cart or delivery changed. Review it again.')
     } catch (error) {
@@ -204,6 +203,32 @@ function Ordering({ client, profile, onProfile }: {
         setSending(false)
         setStreamedReply('')
       }
+    }
+  }
+
+  async function saveBudget(changes: Partial<Pick<CheckoutSettings, 'approved_budget' | 'order_limit'>>) {
+    if (request.current || !cart) return
+    const abort = new AbortController()
+    request.current = abort
+    cartGeneration.current++
+    setSavingBudget(true)
+    try {
+      await api(client, '/api/checkout/settings', {
+        method: 'PATCH', signal: abort.signal,
+        body: JSON.stringify({ ...changes, expected_cart_revision: cart.revision }),
+      })
+      if (abort.signal.aborted) return
+      setReview(null)
+      const { cart: updated, ...settings }: CartStatus = await (
+        await api(client, '/api/cart/status', { signal: abort.signal })
+      ).json()
+      if (!abort.signal.aborted) {
+        setCart(updated)
+        setCheckout(settings)
+      }
+    } finally {
+      request.current = null
+      if (!abort.signal.aborted) setSavingBudget(false)
     }
   }
 
@@ -234,7 +259,7 @@ function Ordering({ client, profile, onProfile }: {
         <div className="composer-row">
           <input aria-label="Message Genie" placeholder="Ask Genie or edit your cart" value={draft}
             maxLength={600} onChange={event => setDraft(event.target.value)} />
-          <button className="primary" disabled={sending || !draft.trim()}>Send</button>
+          <button className="primary" disabled={sending || savingBudget || !draft.trim()}>Send</button>
         </div>
       </form>
     </section>
@@ -257,23 +282,19 @@ function Ordering({ client, profile, onProfile }: {
               <dd>{money(activeReview?.summary.total ?? cart.subtotal)}</dd></div>}
           </dl>
           {!activeReview && review && <p className="error" role="status">Cart or delivery details changed. Review them again.</p>}
-          {activeReview ? <button className="primary full-width" disabled={sending || !!cartError}
+          {activeReview ? <button className="primary full-width" disabled={sending || savingBudget || !!cartError}
             onClick={() => void send('Place the order', activeReview.review_id)}>
             {activeReview.stage === 'additional_approval' ? 'Approve high-value order' : 'Approve and place order'}
           </button> : !!cart?.items.length && <button className="secondary full-width"
-            disabled={sending || !!cartError} onClick={() => void send('Review cart')}>Review cart</button>}
+            disabled={sending || savingBudget || !!cartError} onClick={() => void send('Review cart')}>Review cart</button>}
           {!!cart?.passed_checks.length && <div className="cart-checks">
             <h3>Checks on the last cart update</h3>
             <ul className="checks">
               {cart.passed_checks.map(check => <li key={check}>{checkLabels[check] ?? check.replaceAll('_', ' ')}</li>)}
             </ul>
           </div>}
-          {checkout && <BudgetApproval client={client} settings={checkout.checkout}
-            budget={profile.budget} disabled={sending} onSave={settings => {
-              cartGeneration.current++
-              setReview(null)
-              setCheckout(previous => previous && { ...previous, checkout: settings })
-            }} />}
+          {checkout && <BudgetApproval settings={checkout.checkout} budget={profile.budget}
+            disabled={sending || savingBudget} onSave={saveBudget} />}
           {!!trace.length && <details className="tool-trace">
             <summary>Tool activity</summary>
             <ol>{trace.map((tool, index) => <li key={index}><code>{tool.name}</code>
@@ -287,7 +308,7 @@ function Ordering({ client, profile, onProfile }: {
       </section>}
       <details className="panel panel-body profile">
         <summary>Delivery profile</summary>
-        <ProfileForm client={client} profile={profile} disabled={sending} onSave={saved => {
+        <ProfileForm client={client} profile={profile} disabled={sending || savingBudget} onSave={saved => {
           cartGeneration.current++
           onProfile(saved); setReview(null)
         }} />
@@ -296,27 +317,26 @@ function Ordering({ client, profile, onProfile }: {
   </main>
 }
 
-function BudgetApproval({ client, settings, budget, disabled, onSave }: {
-  client: SupabaseClient; settings: CheckoutSettings; budget: number; disabled: boolean
-  onSave: (settings: CheckoutSettings) => void
+function BudgetApproval({ settings, budget, disabled, onSave }: {
+  settings: CheckoutSettings; budget: number; disabled: boolean
+  onSave: (changes: Partial<Pick<CheckoutSettings, 'approved_budget' | 'order_limit'>>) => Promise<void>
 }) {
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const value = new FormData(event.currentTarget).get('approved_budget')
-    setSaving(true)
+    const data = new FormData(event.currentTarget)
+    const changes: Partial<Pick<CheckoutSettings, 'approved_budget' | 'order_limit'>> = {}
+    for (const field of ['approved_budget', 'order_limit'] as const) {
+      const value = data.get(field)
+      const amount = value === '' ? null : Number(value)
+      if (amount !== settings[field]) changes[field] = amount
+    }
     setError('')
     try {
-      const response = await api(client, '/api/checkout/settings', {
-        method: 'PATCH', body: JSON.stringify({ approved_budget: value === '' ? null : Number(value) }),
-      })
-      onSave(await response.json())
+      if (Object.keys(changes).length) await onSave(changes)
     } catch (error) {
       setError(errorMessage(error))
-    } finally {
-      setSaving(false)
     }
   }
 
@@ -328,12 +348,14 @@ function BudgetApproval({ client, settings, budget, disabled, onSave }: {
     </p>
     <form onSubmit={save}>
       <label htmlFor="approved-budget">Higher budget in rupees</label>
-      <div className="form-row">
-        <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
-          max={Number.MAX_SAFE_INTEGER} step={1} key={settings.approved_budget ?? 'default'}
-          defaultValue={settings.approved_budget ?? ''} disabled={disabled || saving} />
-        <button className="secondary" disabled={disabled || saving}>Apply budget</button>
-      </div>
+      <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
+        max={Number.MAX_SAFE_INTEGER} step={1} key={`budget-${settings.approved_budget}`}
+        defaultValue={settings.approved_budget ?? ''} disabled={disabled} />
+      <label htmlFor="order-limit">Order limit in rupees</label>
+      <input id="order-limit" name="order_limit" type="number" min={0}
+        max={Number.MAX_SAFE_INTEGER} step={1} key={`limit-${settings.order_limit}`}
+        defaultValue={settings.order_limit ?? ''} disabled={disabled} />
+      <button className="secondary" disabled={disabled}>Apply budget</button>
       {error && <p className="error" role="alert">{error}</p>}
     </form>
   </details>
