@@ -48,6 +48,14 @@ The image builds `web/dist` with Node 22 and installs locked Python dependencies
 
 To connect Inspector to this account, copy the MCP token from the signed-in header and paste it into Inspector's bearer field. Keep the token private. It can act on that cart until it expires. See the [Pune walkthrough](docs/demo.md#react-and-mcp-inspector) for the two-client checkout rehearsal.
 
+### Connect to a hosted MCP endpoint
+
+Use Streamable HTTP at `https://<deployment-host>/mcp` with `Authorization: Bearer <token>`. Obtain a fresh token from `POST /api/eval/token` on the same deployment using the example below. Missing and invalid tokens return HTTP 401.
+
+The MCP transport validates `Host` and, when supplied, `Origin`. Loopback is available for local clients. Azure Container Apps supplies metadata for its stable app and revision hostnames, which are allowed automatically. On another platform or with a custom domain, set `TWIGGY_MCP_ALLOWED_HOSTS` to the comma-separated hostnames seen by the app, including any explicit ports, such as `mcp.example.org,mcp.example.org:443`. Add trusted browser origins to `TWIGGY_MCP_ALLOWED_ORIGINS`, such as `https://mcp.example.org`. An origin includes the scheme and any explicit port. Native clients that omit `Origin` only need an allowed host and a valid bearer.
+
+Discovery exposes the eight required tools with typed inputs and outputs. It also exposes `update_cart` for absolute quantity edits, removals, and atomic replacements. A client can use the eight required tools alone. An evaluator that requires exact set equality with eight tool names would see nine.
+
 ## Configure the model client
 
 Copy `.env.example` to `.env` if you do not already have one. A single configured API key selects its provider automatically. Set `LLM_PROVIDER=gemini` or `LLM_PROVIDER=azure` to select a provider explicitly when both API keys are configured. Gemini uses `GEMINI_API_KEY` and an optional `GEMINI_MODEL` override. Azure OpenAI uses `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_BASE_URL` ending in `/openai/v1/`, and `AZURE_OPENAI_DEPLOYMENT` with your deployment name.

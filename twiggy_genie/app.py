@@ -19,6 +19,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, RootModel
 from starlette.concurrency import run_in_threadpool
@@ -80,6 +81,37 @@ from twiggy_genie.evaluation import (
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
 WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "dist"
 LOG = logging.getLogger(__name__)
+
+
+def mcp_transport_security() -> TransportSecuritySettings:
+    loopbacks = ("127.0.0.1", "localhost", "[::1]")
+    hosts = [value for host in loopbacks for value in (host, f"{host}:*")]
+    origins = [f"http://{host}" for host in hosts]
+
+    # Container Apps exposes the revision hostname and the two parts of the stable app hostname.
+    app_name = environ.get("CONTAINER_APP_NAME")
+    dns_suffix = environ.get("CONTAINER_APP_ENV_DNS_SUFFIX")
+    azure_hosts = [
+        environ.get("CONTAINER_APP_HOSTNAME", ""),
+        f"{app_name}.{dns_suffix}" if app_name and dns_suffix else "",
+    ]
+    for host in azure_hosts:
+        if host:
+            hosts.extend((host, f"{host}:443"))
+            origins.append(f"https://{host}")
+
+    for key, allowlist in (
+        ("TWIGGY_MCP_ALLOWED_HOSTS", hosts),
+        ("TWIGGY_MCP_ALLOWED_ORIGINS", origins),
+    ):
+        for value in environ.get(key, "").split(","):
+            entry = value.strip()
+            if "*" in entry or entry.casefold() == "null":
+                raise ValueError(f"{key} must contain exact hosts or origins.")
+            if entry:
+                allowlist.append(entry)
+
+    return TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
 
 
 class PreviewOrderRequest(BaseModel):
@@ -352,7 +384,11 @@ def create_app(
         except CartError as error:
             return mcp_refusal(error)
 
-    mcp_app = mcp.streamable_http_app(json_response=True, stateless_http=True)
+    mcp_app = mcp.streamable_http_app(
+        json_response=True,
+        stateless_http=True,
+        transport_security=mcp_transport_security(),
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

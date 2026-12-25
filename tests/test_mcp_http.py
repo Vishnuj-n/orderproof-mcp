@@ -19,6 +19,11 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Pune", "budget": 500}
+AZURE_DNS_SUFFIX = "example.centralindia.azurecontainerapps.io"
+AZURE_APP_HOST = f"orderproof-mcp.{AZURE_DNS_SUFFIX}"
+AZURE_REVISION_HOST = f"orderproof-mcp--test.{AZURE_DNS_SUFFIX}"
+CUSTOM_MCP_HOST = "mcp.example.test:8443"
+CUSTOM_MCP_ORIGIN = "https://client.example.test"
 
 
 @pytest.fixture(scope="module")
@@ -35,10 +40,16 @@ def checkout_clock() -> list[datetime]:
 def base_url(order_clock: list[datetime], checkout_clock: list[datetime]) -> Iterator[str]:
     from twiggy_genie.app import create_app
 
-    app = create_app(
-        checkout_clock=lambda: checkout_clock[0],
-        delivery_clock=lambda: order_clock[0].timestamp(),
-    )
+    with pytest.MonkeyPatch.context() as config:
+        config.setenv("CONTAINER_APP_NAME", "orderproof-mcp")
+        config.setenv("CONTAINER_APP_ENV_DNS_SUFFIX", AZURE_DNS_SUFFIX)
+        config.setenv("CONTAINER_APP_HOSTNAME", AZURE_REVISION_HOST)
+        config.setenv("TWIGGY_MCP_ALLOWED_HOSTS", f" {CUSTOM_MCP_HOST},mcp2.example.test ")
+        config.setenv("TWIGGY_MCP_ALLOWED_ORIGINS", CUSTOM_MCP_ORIGIN)
+        app = create_app(
+            checkout_clock=lambda: checkout_clock[0],
+            delivery_clock=lambda: order_clock[0].timestamp(),
+        )
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -80,14 +91,82 @@ def place_custard_order(http: httpx.Client) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
+async def mcp_client(base_url: str, token: str, **headers: str) -> AsyncIterator[ClientSession]:
     async with (
-        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as http,
+        httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}", **headers}) as http,
         streamable_http_client(f"{base_url}/mcp", http_client=http) as streams,
         ClientSession(*streams, read_timeout_seconds=5) as client,
     ):
         await client.initialize()
         yield client
+
+
+def test_public_mcp_hostname_accepts_real_client_initialization_and_menu_read(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+
+    async def verify_public_transport() -> None:
+        for host, origin in (
+            (AZURE_APP_HOST, f"https://{AZURE_APP_HOST}"),
+            (f"{AZURE_APP_HOST}:443", f"https://{AZURE_APP_HOST}"),
+            (AZURE_REVISION_HOST, f"https://{AZURE_REVISION_HOST}"),
+            (CUSTOM_MCP_HOST, CUSTOM_MCP_ORIGIN),
+        ):
+            async with mcp_client(base_url, token, Host=host, Origin=origin) as client:
+                tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                assert set(tools) == {
+                    "search_restaurants", "get_menu", "add_to_cart", "update_cart", "view_cart",
+                    "preview_order", "place_order", "track_order", "cancel_order",
+                }
+                assert all(tool.input_schema and tool.output_schema for tool in tools.values())
+                menu = await client.call_tool("get_menu", {"restaurant_id": "R023"})
+                assert not menu.is_error
+                assert menu.structured_content["restaurant"]["id"] == "R023"
+
+    asyncio.run(verify_public_transport())
+
+
+def test_public_mcp_keeps_exact_host_origin_and_bearer_checks(base_url: str) -> None:
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http)
+        headers = {
+            "Host": AZURE_APP_HOST,
+            "Origin": f"https://{AZURE_APP_HOST}",
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {token}",
+        }
+        initialize = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "transport-test", "version": "1"},
+            },
+        }
+        cases = (
+            ({"Host": f"sibling-app.{AZURE_DNS_SUFFIX}"}, 421),
+            ({"Host": "mcp.example.test:8444"}, 421),
+            ({"Origin": f"https://{AZURE_APP_HOST}.example.test"}, 403),
+            ({"Origin": "null"}, 403),
+            ({"Authorization": "Bearer invalid"}, 401),
+        )
+        for override, expected in cases:
+            result = http.post("/mcp", headers={**headers, **override}, json=initialize)
+            assert result.status_code == expected
+
+        del headers["Authorization"]
+        assert http.post("/mcp", headers=headers, json=initialize).status_code == 401
+
+
+@pytest.mark.parametrize("key", ["TWIGGY_MCP_ALLOWED_HOSTS", "TWIGGY_MCP_ALLOWED_ORIGINS"])
+def test_mcp_rejects_wildcard_public_configuration(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    from twiggy_genie.app import create_app
+
+    monkeypatch.setenv(key, "*")
+    with pytest.raises(ValueError, match=key):
+        create_app()
 
 
 def test_eval_issues_fresh_credentials_for_identical_profiles(base_url: str) -> None:
