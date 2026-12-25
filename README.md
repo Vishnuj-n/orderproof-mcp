@@ -161,11 +161,36 @@ With the server running locally, dry-run the first 25 entries in the original `i
 uv run --locked python -m twiggy_genie.intent_eval --dry-run --output data/intent-eval-dry-run.json
 ```
 
-The dry run checks that each case gets a fresh identity and that HTTP and MCP agree on its empty cart. It makes zero model calls. For an authorized live run, configure a model on the local server and replace `--dry-run` with `--approved-live-run`. Set the server's model request limit to cover at most four model requests per intent and pace provider requests for the project's active quota. The harness runs cases sequentially and stops issuing chat turns on provider unavailability or quota exhaustion.
+The dry run checks that each case gets a fresh identity and that HTTP and MCP agree on its empty cart. It makes zero model calls. For a live run, obtain explicit approval for provider usage and set `TWIGGY_CHAT_MODEL_REQUEST_LIMIT` on the local server to the approved request cap. A model-assisted turn can make up to four provider requests. The harness runs cases sequentially and stops issuing chat turns on provider unavailability or quota exhaustion.
 
-The harness preserves the source prompts and profile fields. It uses a ₹500 default budget when the dataset omits one and treats spice levels 3–5 as spicy. It records redacted replies, cart and order state, tool calls, latency, and provider-reported token usage. It exercises approval only for a preview that passes the preceding checks. Review replies marked `needs_review` against the original expectation before publishing a final success rate. Catalog gaps and skipped checks are `unverified`. Live billing cost needs separate provider verification.
+The harness preserves the original opening prompts and profile fields. It uses a ₹500 default budget when the dataset omits one and treats spice levels 3–5 as spicy. To exercise multi-turn flows, save a separate JSON file mapping intent IDs to follow-up turns. This example answers intent 11's quantity clarification and approves the resulting preview in a later turn.
 
-The December 25 local Gemini 3.5 Flash-Lite baseline passed 12 of 25 original intents after reply and catalog review. Eleven failed and two were unverified. The dry run passed all 25 setup checks. The live run made 79 provider requests with zero quota errors, averaged 4.48 agent tool calls and 19.61 seconds of chat time per intent, and recorded one constraint violation. Genie changed the cart before clarifying “something nice.” It placed no order for that intent. Both orders that were placed had explicit approval. The latency includes the evaluation launcher's 6.2-second provider pacing. Live billing cost remains unverified.
+```json
+{
+  "11": [
+    {
+      "message": "Add Fruit Custard Special D0562 for two",
+      "expected_dish_id": "D0562",
+      "expected_quantity": 2
+    },
+    { "message": "Yes", "approve_review": true }
+  ]
+}
+```
+
+```powershell
+uv run --locked python -m twiggy_genie.intent_eval --approved-live-run --follow-ups data/intent-follow-ups.json --output data/intent-eval-live.json
+```
+
+The harness sends a review ID only when the script explicitly approves the current review. A high-value order needs a second scripted approval after the additional challenge. Cases without an available review cannot proceed to scripted approval.
+
+`task_success_rate` divides passes by all selected intents. `verified_success_rate` divides passes by cases with a verified pass or fail. An unfinished conversation or an order awaiting scripted approval is `unresolved`. Replies that need semantic review are `needs_review`. Missing catalog scenarios and skipped checks are `unverified`. The report counts previews and observed orders separately. It sums tool calls and chat latency across turns, then averages those totals over cases with an observed chat response. Live billing cost is unknown until reconciled with provider billing. Request and token counts are reported separately.
+
+### Historical model runs
+
+Early development used Gemini 3.5 Flash-Lite. The historical Gemini evaluation is unverified because the repository lacks its matching raw output. Free-tier rate limits led to a switch to Azure OpenAI for subsequent live testing.
+
+The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and made 42 model requests. It recorded zero previews, four failures, three unverified cases, 18 cases pending review, and zero recorded constraint violations. Cases averaged 1.84 tool calls and 2,958.2 ms of chat time. Billing cost was unknown. These figures predate the checkout and evaluation changes. The current flow has local deterministic HTTP and MCP coverage, and its post-fix live performance remains unverified.
 
 ## Verify
 

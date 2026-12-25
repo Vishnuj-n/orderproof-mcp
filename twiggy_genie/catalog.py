@@ -104,6 +104,13 @@ def _words(text: str) -> set[str]:
     return set(findall(r"\w+", text.casefold()))
 
 
+def _category_words(text: str) -> set[str]:
+    return {_CATEGORY_ALIASES.get(word, word) for word in _words(text)}
+
+
+_CATEGORY_ALIASES = {"dessert": "desserts", "sweet": "desserts", "sweets": "desserts"}
+
+
 def menu_for_query(menu: Menu, query: str | None) -> Menu:
     if query is None:
         return menu
@@ -146,8 +153,8 @@ def search_menus(
     city = customer.profile.city
     coordinates = customer.coordinates_for(destination)
     allergens = {canonical_allergen(tag) for tag in customer.profile.allergens}
-    query = _words(filters.query or "")
-    cuisine = (filters.cuisine or "").casefold()
+    query = _category_words(filters.query or "")
+    cuisine = _category_words(filters.cuisine or "")
     max_price = budget_limit
     if filters.max_price is not None:
         max_price = min(max_price, filters.max_price)
@@ -160,8 +167,9 @@ def search_menus(
         if filters.min_rating is not None and restaurant.rating < filters.min_rating:
             continue
         travel = restaurant.delivery_travel_minutes(coordinates)
-        cuisine_matches = not cuisine or restaurant.cuisine.casefold() == cuisine
-        restaurant_words = _words(f"{restaurant.id} {restaurant.name} {restaurant.cuisine}")
+        cuisine_words = _category_words(restaurant.cuisine)
+        cuisine_matches = not cuisine or cuisine_words == cuisine
+        restaurant_words = _category_words(f"{restaurant.id} {restaurant.name}") | cuisine_words
         matches: list[DishEstimate] = []
         for dish in menu.dishes:
             if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
@@ -178,8 +186,8 @@ def search_menus(
             ):
                 continue
             estimate = DishEstimate(**dish.model_dump(), eta_minutes=eta)
-            dish_words = _words(f"{dish.id} {dish.name}")
-            if cuisine_matches and (query <= dish_words or query <= restaurant_words):
+            dish_words = _category_words(f"{dish.id} {dish.name}")
+            if cuisine_matches and (query <= (dish_words | cuisine_words) or query <= restaurant_words):
                 matches.append(estimate)
             else:
                 rank = (
