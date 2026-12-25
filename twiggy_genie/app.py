@@ -402,6 +402,9 @@ def create_app(
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
+            on_order_limit=lambda customer, limit: commerce.update_checkout_settings(
+                customer, CheckoutSettingsEdit(order_limit=limit)
+            ),
         )
         accounts = SupabaseAccounts.from_environment(supabase_transport)
         try:

@@ -510,12 +510,14 @@ class ScriptedModel:
         self.completions = self
         self._responses = list(responses)
         self.requests = []
+        self.kwargs = []
 
     async def close(self):
         pass
 
     async def create(self, *, messages, tools, **kwargs):
-        self.requests.append(messages)
+        self.requests.append(list(messages))
+        self.kwargs.append(kwargs)
         return self._responses.pop(0)
 
 
@@ -555,7 +557,7 @@ def _run_scripted_turn(responses, message, *, request_limit=10, profile=None):
 
 
 def test_invalid_tool_error_categories():
-    multiple, _ = _run_scripted_turn(
+    multiple, multiple_model = _run_scripted_turn(
         [
             _completion_with_calls(
                 [
@@ -570,11 +572,27 @@ def test_invalid_tool_error_categories():
                         "function": {"name": "preview_order", "arguments": "{}"},
                     },
                 ]
-            )
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_3",
+                        "type": "function",
+                        "function": {"name": "preview_order", "arguments": "{}"},
+                    },
+                    {
+                        "id": "call_4",
+                        "type": "function",
+                        "function": {"name": "preview_order", "arguments": "{}"},
+                    },
+                ]
+            ),
         ],
         "View the preview",
     )
     assert multiple["error"] == "model_multiple_tool_calls"
+    assert len(multiple_model.requests) == 2
+    assert multiple_model.kwargs[0]["parallel_tool_calls"] is False
 
     unexpected_type, _ = _run_scripted_turn(
         [
@@ -768,3 +786,110 @@ def test_exact_dish_id_resolves_deterministically_when_model_guesses_wrong_resta
     system_text = " ".join(m["content"] for m in model.requests[0] if m["role"] == "system")
     assert "D0562 belongs to restaurant R023" in system_text
     assert "Fruit Custard Special" not in system_text
+
+
+def test_multiple_tool_calls_recovers_once_and_disables_parallel():
+    turn, model = _run_scripted_turn(
+        [
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_a",
+                        "type": "function",
+                        "function": {
+                            "name": "search_restaurants",
+                            "arguments": json.dumps({"diet": "jain", "query": "gluten free"}),
+                        },
+                    },
+                    {
+                        "id": "call_b",
+                        "type": "function",
+                        "function": {
+                            "name": "search_restaurants",
+                            "arguments": json.dumps({"diet": "jain"}),
+                        },
+                    },
+                ]
+            ),
+            _completion_with_calls(
+                [
+                    {
+                        "id": "call_c",
+                        "type": "function",
+                        "function": {
+                            "name": "search_restaurants",
+                            "arguments": json.dumps({"diet": "jain"}),
+                        },
+                    }
+                ]
+            ),
+            ChatCompletion.model_validate(
+                {
+                    "id": "chatcmpl-final",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "fake",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Here are Jain options I found.",
+                            },
+                        }
+                    ],
+                }
+            ),
+        ],
+        "jain food, gluten free",
+    )
+    assert turn["error"] is None
+    assert turn["reply"] == "Here are Jain options I found."
+    assert len(model.requests) == 3
+    assert all(call_kwargs["parallel_tool_calls"] is False for call_kwargs in model.kwargs)
+    tool_feedback = [m for m in model.requests[1] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_feedback] == ["call_a", "call_b"]
+    assert json.loads(tool_feedback[0]["content"])["code"] == "multiple_tool_calls"
+
+
+def test_chat_spending_limit_syncs_with_commerce_order_limit(monkeypatch):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", f"{base_url}/mcp")
+        monkeypatch.setenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")
+        app = create_app()
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+
+            async def exercise():
+                async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+                    token = (
+                        (await http.post("/api/eval/token", json=PROFILE))
+                        .raise_for_status()
+                        .json()["token"]
+                    )
+                    http.headers["Authorization"] = f"Bearer {token}"
+                    await http.post("/api/chat", json={"message": "Find dessert under 150"})
+                    status = (await http.get("/api/cart/status")).raise_for_status().json()
+                    refused = await http.post(
+                        "/api/cart/items", json={"dish_id": "D0562", "quantity": 2}
+                    )
+                    return status, refused
+
+            status, refused = asyncio.run(exercise())
+            assert status["checkout"]["order_limit"] == 150
+            assert refused.status_code == 422
+            assert refused.json()["detail"]["code"] == "order_limit_exceeded"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            assert not thread.is_alive()

@@ -261,10 +261,17 @@ class Conversation:
 
 
 class ChatController:
-    def __init__(self, mcp_url: str, request_limit: int, model_factory=create_model_client):
+    def __init__(
+        self,
+        mcp_url: str,
+        request_limit: int,
+        model_factory=create_model_client,
+        on_order_limit: Callable[[EvaluationCustomer, int], object] | None = None,
+    ):
         self._mcp_url = mcp_url
         self._remaining = request_limit
         self._factory = model_factory
+        self._on_order_limit = on_order_limit
         self._model = None
         self._conversations: dict[UUID, Conversation] = {}
 
@@ -308,8 +315,15 @@ class ChatController:
                 await self._preview(session, turn, state)
             else:
                 state.pending = None
+                previous_cap = state.cap
                 constraints = TurnConstraints.from_message(request.message, state.cap)
                 state.cap = constraints.cap
+                if (
+                    self._on_order_limit is not None
+                    and constraints.cap is not None
+                    and constraints.cap != previous_cap
+                ):
+                    await asyncio.to_thread(self._on_order_limit, customer, constraints.cap)
                 offered = state.choice
                 state.choice = None
                 if confirming_swap:
@@ -464,6 +478,7 @@ class ChatController:
                             if round_index < MAX_MODEL_ROUNDS - 1
                             or name not in {"search_restaurants", "get_menu"}
                     ],
+                    parallel_tool_calls=False,
                     max_completion_tokens=350,
                 )
             except APIStatusError as error:
@@ -495,6 +510,43 @@ class ChatController:
                 turn.error = "model_empty_response"
                 break
             if len(calls) != 1:
+                if (
+                    not repair_attempted
+                    and round_index < MAX_MODEL_ROUNDS - 1
+                    and self._remaining > 0
+                ):
+                    repair_attempted = True
+                    tool_calls = [
+                        cast(
+                            ChatCompletionMessageToolCallParam,
+                            item.model_dump(exclude_none=True),
+                        )
+                        for item in calls
+                    ]
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": reply.content,
+                            "tool_calls": tool_calls,
+                        }
+                    )
+                    for item in calls:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": item.id,
+                                "content": json.dumps(
+                                    {
+                                        "code": "multiple_tool_calls",
+                                        "error": "Return exactly one tool call per turn.",
+                                        "instruction": (
+                                            "Retry with only one tool call; do not call multiple tools in parallel."
+                                        ),
+                                    }
+                                ),
+                            }
+                        )
+                    continue
                 turn.error = "model_multiple_tool_calls"
                 break
             if calls[0].type != "function":

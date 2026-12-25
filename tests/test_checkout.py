@@ -95,3 +95,27 @@ def test_placement_rechecks_catalog(
             commerce.place_order(customer, preview.confirmation_id)
         assert still_stale.value.code == "stale_preview"
         assert commerce.list_orders(customer) == []
+
+
+def test_profile_change_revalidates_cart_checks(
+    menu: Menu, customer: EvaluationCustomer
+) -> None:
+    commerce = Commerce({menu.restaurant.id: menu})
+    added = commerce.add_to_cart(customer, CartAddition(dish_id="D0562"))
+    assert "listed_allergens" in added.passed_checks
+    assert "diet" in added.passed_checks
+
+    updated = EvaluationCustomer(
+        id=customer.id,
+        profile=customer.profile.model_copy(update={"allergens": ["peanut", "dairy"]}),
+        address=customer.address,
+    )
+    commerce.profile_changed(updated)
+    after = commerce.view_cart(updated)
+    assert after.revision > added.revision
+    assert "listed_allergens" not in after.passed_checks
+    assert "diet" in after.passed_checks
+
+    with pytest.raises(CartError) as failure:
+        commerce.preview_order(updated)
+    assert failure.value.code == "allergen_conflict"

@@ -306,7 +306,49 @@ class Commerce:
     def profile_changed(self, customer: EvaluationCustomer) -> None:
         with self._state(customer.id, write=True) as state:
             checkout = self._current_checkout(customer, state)
-            state.checkout = checkout.clear_budget_approval()
+            checkout = checkout.clear_budget_approval()
+            state.checkout = checkout
+            cart = state.cart
+            if not cart.items:
+                return
+            checks: list[CartCheck] = []
+            diet_ok = True
+            allergen_ok = True
+            open_ok = True
+            allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
+            for item in cart.items:
+                try:
+                    dish, restaurant = self._find_dish(item.dish_id, self._menus.values())
+                except CartError:
+                    diet_ok = False
+                    allergen_ok = False
+                    open_ok = False
+                    break
+                if restaurant.city != customer.profile.city or not restaurant.is_open:
+                    open_ok = False
+                if not allows_diet(customer.profile.diet, dish):
+                    diet_ok = False
+                if listed_allergen_conflicts(allergens, dish):
+                    allergen_ok = False
+            if diet_ok:
+                checks.append("diet")
+            if allergen_ok:
+                checks.append("listed_allergens")
+            if open_ok:
+                checks.append("restaurant_open")
+            try:
+                self._check_budget(customer, checkout.settings, cart.subtotal)
+            except CartError:
+                pass
+            else:
+                checks.append(
+                    "approved_budget" if cart.subtotal > customer.profile.budget else "default_budget"
+                )
+            new_checks = tuple(checks)
+            if new_checks != cart.passed_checks:
+                state.cart = cart.model_copy(
+                    update={"passed_checks": new_checks, "revision": cart.revision + 1}
+                )
 
     def add_to_cart(self, customer: EvaluationCustomer, addition: CartAddition) -> Cart:
         with self._state(customer.id, write=True) as state:
