@@ -78,13 +78,13 @@ function Customer({ client, email }: { client: SupabaseClient; email: string }) 
   return <>
     <Header><div className="account-actions">
       <span className="email">{email}</span>
-      {profile && <button className="secondary" onClick={copyBearer}>Copy MCP token</button>}
-      <button className="secondary" onClick={signOut}>Sign out</button>
+      {profile && <button type="button" className="secondary" onClick={copyBearer}>Copy MCP token</button>}
+      <button type="button" className="secondary" onClick={signOut}>Sign out</button>
     </div></Header>
     {error && <p className="account-notice error" role="alert">{error}</p>}
     {status && <p className="account-notice" role="status">{status}</p>}
     {profile === undefined && <main className="account-page">
-      {error ? <button className="secondary" onClick={() => { setError(''); setLoad(load + 1) }}>Retry</button>
+      {error ? <button type="button" className="secondary" onClick={() => { setError(''); setLoad(load + 1) }}>Retry</button>
         : <p role="status">Loading your profile…</p>}
     </main>}
     {profile === null && <main className="account-page"><section className="panel account-card">
@@ -244,7 +244,7 @@ function Ordering({ client, profile, onProfile }: {
         {!messages.length && <div className="start-chat">
           <h2>What would you like to order?</h2>
           <div className="suggestions">{suggestions.map(message =>
-            <button className="secondary" key={message} onClick={() => void send(message)}>{message}</button>
+            <button type="button" className="secondary" key={message} onClick={() => void send(message)}>{message}</button>
           )}</div>
         </div>}
         {messages.map((message, index) => <p key={index} className={`message ${message.role}`}>
@@ -259,7 +259,7 @@ function Ordering({ client, profile, onProfile }: {
         <div className="composer-row">
           <input aria-label="Message Genie" placeholder="Ask Genie or edit your cart" value={draft}
             maxLength={600} onChange={event => setDraft(event.target.value)} />
-          <button className="primary" disabled={sending || savingBudget || !draft.trim()}>Send</button>
+          <button type="submit" className="primary" disabled={sending || savingBudget || !draft.trim()}>Send</button>
         </div>
       </form>
     </section>
@@ -282,10 +282,10 @@ function Ordering({ client, profile, onProfile }: {
               <dd>{money(activeReview?.summary.total ?? cart.subtotal)}</dd></div>}
           </dl>
           {!activeReview && review && <p className="error" role="status">Cart or delivery details changed. Review them again.</p>}
-          {activeReview ? <button className="primary full-width" disabled={sending || savingBudget || !!cartError}
+          {activeReview ? <button type="button" className="primary full-width" disabled={sending || savingBudget || !!cartError}
             onClick={() => void send('Place the order', activeReview.review_id)}>
             {activeReview.stage === 'additional_approval' ? 'Approve high-value order' : 'Approve and place order'}
-          </button> : !!cart?.items.length && <button className="secondary full-width"
+          </button> : !!cart?.items.length && <button type="button" className="secondary full-width"
             disabled={sending || savingBudget || !!cartError} onClick={() => void send('Review cart')}>Review cart</button>}
           {!!cart?.passed_checks.length && <div className="cart-checks">
             <h3>Checks on the last cart update</h3>
@@ -355,7 +355,7 @@ function BudgetApproval({ settings, budget, disabled, onSave }: {
       <input id="order-limit" name="order_limit" type="number" min={0}
         max={Number.MAX_SAFE_INTEGER} step={1} key={`limit-${settings.order_limit}`}
         defaultValue={settings.order_limit ?? ''} disabled={disabled} />
-      <button className="secondary" disabled={disabled}>Apply budget</button>
+      <button type="submit" className="secondary" disabled={disabled}>Apply budget</button>
       {error && <p className="error" role="alert">{error}</p>}
     </form>
   </details>

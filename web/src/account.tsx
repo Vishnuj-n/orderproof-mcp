@@ -52,11 +52,11 @@ export function SignIn({ client }: { client: SupabaseClient }) {
           autoComplete={mode === 'in' ? 'current-password' : 'new-password'} /></label>
         {error && <p role="alert" className="error">{error}</p>}
         {status && <p role="status">{status}</p>}
-        <button className="primary" disabled={busy}>
+        <button type="submit" className="primary" disabled={busy}>
           {busy ? 'Please wait…' : mode === 'in' ? 'Sign in' : 'Sign up'}
         </button>
       </form>
-      <button className="text-button" disabled={busy} onClick={() => {
+      <button type="button" className="text-button" disabled={busy} onClick={() => {
         setMode(mode === 'in' ? 'up' : 'in'); setError(''); setStatus('')
       }}>{mode === 'in' ? 'Create an account' : 'Back to sign in'}</button>
     </section>
@@ -127,7 +127,7 @@ export function ProfileForm({ client, profile, onSave, disabled = false }: {
         defaultValue={profile?.allergens.join(', ')} /></label>
       <label>Default budget (₹) <input name="budget" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" required
         defaultValue={profile?.budget ?? 250} /></label>
-      <button className="primary">{busy ? 'Saving…' : 'Save profile'}</button>
+      <button type="submit" className="primary">{busy ? 'Saving…' : 'Save profile'}</button>
     </fieldset>
     {error && <p role="alert" className="error">{error}</p>}
     {status && <p role="status">{status}</p>}
