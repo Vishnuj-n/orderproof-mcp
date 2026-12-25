@@ -1,0 +1,46 @@
+# Azure Container Apps specification template
+# Placeholders (__NAME__) are replaced by deploy/azure/deploy.ps1 before calling
+# `az containerapp create --yaml` / `az containerapp update --yaml`.
+properties:
+  managedEnvironmentId: __MANAGED_ENVIRONMENT_ID__
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      external: true
+      targetPort: 8000
+      transport: auto
+      allowInsecure: false
+  template:
+    containers:
+      - name: orderproof-mcp
+        image: __IMAGE__
+        resources:
+          cpu: 0.25
+          memory: 0.5Gi
+        env:
+          - name: TWIGGY_CATALOG_DIR
+            value: /app/data/twiggy_genie_v1
+          - name: TWIGGY_INTERNAL_MCP_URL
+            value: http://127.0.0.1:8000/mcp
+        volumeMounts:
+          - volumeName: twiggy-data-volume
+            mountPath: /app/data/twiggy_genie_v1
+        probes:
+          - type: Liveness
+            httpGet:
+              path: /
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+    scale:
+      minReplicas: __MIN_REPLICAS__
+      maxReplicas: 1
+      rules:
+        - name: http-scale-rule
+          http:
+            metadata:
+              concurrentRequests: "10"
+    volumes:
+      - name: twiggy-data-volume
+        storageType: AzureFile
+        storageName: twiggy-data
