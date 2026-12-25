@@ -14,12 +14,10 @@ from twiggy_genie.catalog import (
     Menu,
     Restaurant,
     RestaurantSearch,
-    canonical_allergen,
-    expand_allergen,
     listed_allergen_conflicts,
     search_menus,
-    unrecognized_allergens,
 )
+from twiggy_genie.domain import canonical_allergen, expand_allergen, unrecognized_allergens
 from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 from twiggy_genie.intent_eval import run_intents
 from twiggy_genie.mcp_client import connect_mcp

@@ -8,9 +8,9 @@ from twiggy_genie.catalog import (
     Menu,
     Restaurant,
     SearchResults,
-    expand_allergen,
 )
 from twiggy_genie.chat_intent import DISH_ID
+from twiggy_genie.domain import KNOWN_ALLERGENS, expand_allergen
 
 CATALOG_LABEL = re.compile(r"[\w &'’().,/-]{1,64}")
 CATALOG_INSTRUCTION = re.compile(
@@ -20,7 +20,6 @@ CATALOG_INSTRUCTION = re.compile(
     r"confirmation[_ ]id|authorization|bearer)\b",
     re.IGNORECASE,
 )
-CATALOG_ALLERGENS = {"dairy", "egg", "gluten", "peanut", "shellfish", "soy", "tree_nut"}
 
 
 def _catalog_label(label: str, fallback: str) -> str:
@@ -45,7 +44,7 @@ def _model_menu(restaurant: Restaurant, dishes: Sequence[Dish], limit: int) -> d
                 **dish.model_dump(exclude={"name", "allergens"}),
                 "name": _catalog_label(dish.name, dish.id),
                 "allergens": sorted(
-                    CATALOG_ALLERGENS.intersection(
+                    KNOWN_ALLERGENS.intersection(
                         expanded for tag in dish.allergens for expanded in expand_allergen(tag)
                     )
                 ),

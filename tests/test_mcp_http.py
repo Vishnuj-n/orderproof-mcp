@@ -466,9 +466,12 @@ def test_concurrent_checkout_creates_one_order(base_url: str, distinct_previews:
 
         def place(confirmation_id: str) -> httpx.Response:
             starting_line.wait()
-            return httpx.post(
-                f"{base_url}/api/orders", headers=headers, json={"confirmation_id": confirmation_id}
-            )
+            with httpx.Client() as client:
+                return client.post(
+                    f"{base_url}/api/orders",
+                    headers=headers,
+                    json={"confirmation_id": confirmation_id},
+                )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(place, [first, second]))
@@ -542,7 +545,8 @@ def test_mcp_requires_a_valid_bearer(base_url: str, authorization: str | None) -
     if authorization is not None:
         headers["Authorization"] = authorization
 
-    response = httpx.post(f"{base_url}/mcp", headers=headers, json={})
+    with httpx.Client() as client:
+        response = client.post(f"{base_url}/mcp", headers=headers, json={})
 
     assert response.status_code == 401
     assert response.headers["WWW-Authenticate"].startswith("Bearer")

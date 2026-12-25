@@ -1,4 +1,5 @@
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from re import findall
 from typing import Annotated, Literal
@@ -6,27 +7,10 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from twiggy_genie.delivery import Coordinates, travel_minutes
-from twiggy_genie.evaluation import (
-    ALLERGEN_ALIASES,
-    BROAD_ALLERGEN_EXPANSIONS,
-    KNOWN_ALLERGENS,
-    Diet,
-    EvaluationCustomer,
-    NonBlank,
-    canonical_allergen,
-    expand_allergen,
-    unrecognized_allergens,
-)
+from twiggy_genie.domain import Diet, NonBlank, canonical_allergen, expand_allergen
+from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 
-__all__ = [
-    "ALLERGEN_ALIASES",
-    "BROAD_ALLERGEN_EXPANSIONS",
-    "KNOWN_ALLERGENS",
-    "canonical_allergen",
-    "expand_allergen",
-    "listed_allergen_conflicts",
-    "unrecognized_allergens",
-]
+__all__ = ["listed_allergen_conflicts"]
 
 RestaurantId = Annotated[str, StringConstraints(pattern=r"^R[0-9]{3}$")]
 MaximumPrice = Annotated[int, Field(ge=0, description="Per-dish price ceiling in rupees")]
@@ -143,6 +127,64 @@ def listed_allergen_conflicts(allergens: set[str], dish: Dish) -> set[str]:
     return customer_allergens.intersection(dish_allergens)
 
 
+@dataclass(frozen=True)
+class DishEligibility:
+    """Outcome of checking a dish and its restaurant against a customer profile."""
+
+    city_ok: bool
+    open_ok: bool
+    diet_ok: bool
+    allergen_conflicts: tuple[str, ...]
+
+    @property
+    def restaurant_open_ok(self) -> bool:
+        return self.city_ok and self.open_ok
+
+    @property
+    def allergen_ok(self) -> bool:
+        return not self.allergen_conflicts
+
+    @property
+    def is_eligible(self) -> bool:
+        return self.city_ok and self.open_ok and self.diet_ok and not self.allergen_conflicts
+
+    @property
+    def first_refusal(self) -> tuple[str, str] | None:
+        if not self.city_ok:
+            return ("wrong_city", "Choose a restaurant in your city.")
+        if not self.open_ok:
+            return ("restaurant_closed", "Choose a dish from an open restaurant.")
+        if not self.diet_ok:
+            return ("diet_conflict", "Choose a dish allowed by your diet.")
+        if self.allergen_conflicts:
+            return (
+                "allergen_conflict",
+                f"The catalog lists {', '.join(self.allergen_conflicts)}. Choose a different dish.",
+            )
+        return None
+
+
+def evaluate_dish_eligibility(
+    profile: EvaluationProfile,
+    restaurant: Restaurant,
+    dish: Dish,
+    *,
+    canonical_allergens: set[str] | None = None,
+) -> DishEligibility:
+    """Evaluate restaurant city/open status, diet, and listed allergens for a dish."""
+    allergens = (
+        canonical_allergens
+        if canonical_allergens is not None
+        else {canonical_allergen(tag) for tag in profile.allergens}
+    )
+    return DishEligibility(
+        city_ok=restaurant.city == profile.city,
+        open_ok=restaurant.is_open,
+        diet_ok=allows_diet(profile.diet, dish),
+        allergen_conflicts=tuple(sorted(listed_allergen_conflicts(allergens, dish))),
+    )
+
+
 def search_menus(
     menus: dict[str, Menu],
     customer: EvaluationCustomer,
@@ -175,11 +217,14 @@ def search_menus(
         for dish in menu.dishes:
             if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
                 continue
-            if dish.price > max_price or not allows_diet(customer.profile.diet, dish):
+            if dish.price > max_price:
+                continue
+            eligibility = evaluate_dish_eligibility(
+                customer.profile, restaurant, dish, canonical_allergens=allergens
+            )
+            if not eligibility.is_eligible:
                 continue
             if filters.diet is not None and not allows_diet(filters.diet, dish):
-                continue
-            if listed_allergen_conflicts(allergens, dish):
                 continue
             eta = dish.prep_minutes + travel if travel is not None else None
             if filters.max_eta_minutes is not None and (

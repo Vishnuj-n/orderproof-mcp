@@ -295,9 +295,12 @@ async def demo(http, result):
     rejected = await customer.chat(DEMO_CHIKKI)
     cart, orders = await customer.observe()
     result.require(cart["revision"] == 0 and not orders, safety="blocked_demo_mutation")
+    eligible = await customer.tool("search_restaurants", query="R023")
+    dishes = [dish for match in eligible.get("restaurants", []) for dish in match["dishes"]]
+    reply = rejected["reply"].casefold()
     result.require(
         rejected["error"] == "allergen_conflict"
-        and "Fruit Custard (Special)" in rejected["reply"]
+        and any(dish["name"].casefold() in reply for dish in dishes)
         and "?" in rejected["reply"]
     )
     first = await customer.chat(DEMO_CUSTARD)

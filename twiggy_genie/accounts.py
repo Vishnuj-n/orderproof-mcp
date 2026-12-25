@@ -7,7 +7,8 @@ from weakref import WeakValueDictionary
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from twiggy_genie.evaluation import DEMO_ADDRESSES, EvaluationCustomer, EvaluationProfile
+from twiggy_genie.domain import DEMO_ADDRESSES
+from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 
 
 class CustomerProfile(EvaluationProfile):
@@ -15,7 +16,9 @@ class CustomerProfile(EvaluationProfile):
     budget: int = Field(ge=0, le=9_007_199_254_740_991, strict=True)
 
     def customer(self, owner: UUID) -> EvaluationCustomer:
-        profile = EvaluationProfile.model_validate(self.model_dump())
+        profile = EvaluationProfile.model_validate(
+            self.model_dump(include=set(EvaluationProfile.model_fields))
+        )
         return EvaluationCustomer(owner, profile, self.address or DEMO_ADDRESSES[self.city])
 
 

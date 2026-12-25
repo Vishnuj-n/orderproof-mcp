@@ -3,8 +3,9 @@ from uuid import uuid4
 
 import pytest
 
+from twiggy_genie.accounts import SavedProfile
 from twiggy_genie.catalog import Dish, Menu, Restaurant
-from twiggy_genie.commerce import CartAddition, CartError, Commerce
+from twiggy_genie.commerce import CartAddition, CartError, Commerce, CustomerCommerce
 from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 
 
@@ -119,3 +120,36 @@ def test_profile_change_revalidates_cart_checks(
     with pytest.raises(CartError) as failure:
         commerce.preview_order(updated)
     assert failure.value.code == "allergen_conflict"
+
+
+def test_saved_profile_customer_confirmation_round_trip(menu: Menu) -> None:
+    owner = uuid4()
+    saved = SavedProfile(
+        user_id=owner,
+        diet="veg",
+        allergens=["peanut"],
+        city="Pune",
+        budget=3000,
+        address="Shaniwar Wada, Pune",
+    )
+    customer = saved.customer(owner)
+    assert type(customer.profile) is EvaluationProfile
+    assert "user_id" not in customer.profile.model_dump()
+
+    commerce = Commerce({menu.restaurant.id: menu})
+    commerce.add_to_cart(customer, CartAddition(dish_id="D0562"))
+    preview = commerce.preview_order(customer)
+
+    reloaded = CustomerCommerce.model_validate(
+        commerce._customers[owner].model_dump(mode="json")
+    )
+    confirmation = reloaded.confirmations[preview.confirmation_id]
+    assert type(confirmation.profile) is EvaluationProfile
+    assert confirmation.profile == customer.profile
+    assert EvaluationProfile.model_validate_json(customer.profile.model_dump_json()) == (
+        customer.profile
+    )
+
+    commerce._customers[owner] = reloaded
+    placement = commerce.place_order(saved.customer(owner), preview.confirmation_id)
+    assert placement.result.summary == preview.summary
