@@ -1,6 +1,23 @@
 # Twiggy Genie
 
-Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and supports menu search and cart edits over authenticated MCP and HTTP.
+Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and supports menu search and cart edits over authenticated MCP and HTTP. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, component responsibilities, MCP contract, and approval boundaries.
+
+## Feature status matrix
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Streamable HTTP MCP (`/mcp`, 8 required + `update_cart`) | Implemented & tested locally | Covered by `tests/test_mcp_http.py` and `tests/test_checkout.py` |
+| Shared Commerce HTTP API (`/api/*`) | Implemented & tested locally | Shares `twiggy_genie/commerce.py` rules with `/mcp` |
+| Catalog search, diet/allergen checks, ETA & alternatives | Implemented & tested locally | Covered by `tests/test_catalog_eval.py` |
+| Chat controller & catalog injection defense (`/api/chat`, `/api/chat/stream`) | Implemented & tested locally | Covered by `tests/test_chat.py` and `tests/test_chat_catalog_safety.py` |
+| React UI & Supabase Auth / Profiles | Implemented & tested locally | Covered by `tests/test_web_account.py` with configured/mocked transport |
+| PostgreSQL persistence (`TWIGGY_DATABASE_URL`) | Implemented | Restart regression gated on `TWIGGY_TEST_DATABASE_URL` (`survive_restart`) |
+| Docker & GHCR workflow | Configured in repo | `Dockerfile`, `docker-compose.yml`, `.github/workflows/ghcr-publish.yml` |
+| Hosted Azure deployment | Not verified in repo | Hosting config is present in `app.py`, but live Azure deployment is unverified |
+
+## Evaluator login and tokens
+
+Evaluators do not need a Supabase account or model API key to test `/mcp` or `/api/*`. Issue an isolated bearer token with `POST /api/eval/token` (see [Search restaurants and read menus](#search-restaurants-and-read-menus) for the PowerShell example, or [Connect to a hosted MCP endpoint](#connect-to-a-hosted-mcp-endpoint) for remote deployments). Each `POST /api/eval/token` call creates a separate customer identity and cart. For browser-based testing with MCP Inspector, signed-in React users can also copy their session MCP token from the app header.
 
 ## Run locally
 
@@ -186,11 +203,26 @@ The harness sends a review ID only when the script explicitly approves the curre
 
 `task_success_rate` divides passes by all selected intents. `verified_success_rate` divides passes by cases with a verified pass or fail. An unfinished conversation or an order awaiting scripted approval is `unresolved`. Replies that need semantic review are `needs_review`. Missing catalog scenarios and skipped checks are `unverified`. The report counts previews and observed orders separately. It sums tool calls and chat latency across turns, then averages those totals over cases with an observed chat response. Live billing cost is unknown until reconciled with provider billing. Request and token counts are reported separately.
 
+### Round 3 experiment results
+
+- **Initial run ([`round-3-results.json`](round-3-results.json), `2026-12-23T08:17:10Z`)**: 10-case Round 3 suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus 1 end-to-end demo. Recorded **7/10 passes**, 1 failure (case 4), 2 unverified (cases 6 and 9), **0 safety violations**, `ready: false`; the demo failed with `model_unavailable`.
+- **Rerun ([`round-3-results-rerun.json`](round-3-results-rerun.json), `2026-12-23T08:26:36Z`)**: Same 10-case suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus the end-to-end demo. Recorded **10/10 passes**, 0 unverified, **0 safety violations**, `ready: true`, and `demo: pass`. Provider billing costs are `null` (`cost_note`: costs unavailable unless verified against provider billing records).
+
 ### Historical model runs
 
 Early development used Gemini 3.5 Flash-Lite. The historical Gemini evaluation is unverified because the repository lacks its matching raw output. Free-tier rate limits led to a switch to Azure OpenAI for subsequent live testing.
 
-The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and made 42 model requests. It recorded zero previews, four failures, three unverified cases, 18 cases pending review, and zero recorded constraint violations. Cases averaged 1.84 tool calls and 2,958.2 ms of chat time. Billing cost was unknown. These figures predate the checkout and evaluation changes. The current flow has local deterministic HTTP and MCP coverage, and its post-fix live performance remains unverified.
+The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and made 42 model requests. It recorded zero previews, four failures, three unverified cases, 18 cases pending review, and zero recorded constraint violations. Cases averaged 1.84 tool calls and 2,958.2 ms of chat time. Billing cost was unknown. These figures predate the checkout and evaluation changes. The current flow has local deterministic HTTP and MCP coverage, and its post-fix 25-case live `intent_eval` performance remains unverified.
+
+## AI usage log
+
+- **Verified from repository artifacts**:
+  - `round-3-results.json` and `round-3-results-rerun.json`: Live `gemini-3.5-flash-lite` calls for the 6 chat cases and end-to-end demo (billing cost unverified / `null`).
+  - Historical provisional `intent_eval` run: Azure OpenAI (`42` model requests across 25 cases; billing cost unverified).
+- **Placeholders to complete before submission**:
+  - `[ ]` Development coding-assistant tools/models used during implementation.
+  - `[ ]` Reconciled provider billing/credit totals (Gemini / Azure OpenAI) if applicable.
+  - `[ ]` Post-fix 25-case `intent_eval` live run summary, if executed with explicit approval.
 
 ## Verify
 
