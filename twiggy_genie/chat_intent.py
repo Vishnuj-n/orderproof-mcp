@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
 
 from twiggy_genie.catalog import Dish
+from twiggy_genie.domain import Diet
 
 DISH_ID = re.compile(r"\bD\d{4}\b", re.IGNORECASE)
 _RESTAURANT_ID = re.compile(r"\bR\d{3}\b")
@@ -179,7 +179,7 @@ def is_generic_meal_query(query: str) -> bool:
     return set(dish_words(query)) <= _GENERIC_MEAL_WORDS
 
 
-def requested_diet(message: str) -> Literal["jain", "veg", "eggetarian"] | None:
+def requested_diet(message: str) -> Diet | None:
     """Return the dietary restriction explicitly named in ``message``, if any."""
     if re.search(r"\bjain\b", message, re.IGNORECASE):
         return "jain"
@@ -208,9 +208,14 @@ def is_add_request(message: str) -> bool:
     return ADD_REQUEST.search(message) is not None
 
 
+def _strip_polite_prefix(message: str) -> str:
+    """Strip a leading polite request prefix from ``message``."""
+    return re.sub(POLITE_REQUEST, "", message, count=1, flags=re.IGNORECASE)
+
+
 def is_valid_cart_edit_request(message: str) -> bool:
     """Return whether ``message`` is a valid cart quantity or removal edit."""
-    request = re.sub(POLITE_REQUEST, "", message, count=1, flags=re.IGNORECASE)
+    request = _strip_polite_prefix(message)
     hinglish_edit = re.search(r"\bdo kar do[.!]?$", request, re.IGNORECASE)
     return bool(
         (EDIT_REQUEST.match(request) or hinglish_edit)
@@ -220,7 +225,7 @@ def is_valid_cart_edit_request(message: str) -> bool:
 
 def parse_cart_edit_quantity(message: str, constraints: TurnConstraints) -> int | None:
     """Parse the target quantity for a cart edit, returning ``0`` for removal."""
-    request = re.sub(POLITE_REQUEST, "", message, count=1, flags=re.IGNORECASE)
+    request = _strip_polite_prefix(message)
     if re.match(r"(?:remove|delete)\b", request, re.IGNORECASE):
         return 0
     if constraints.quantity is not None:
