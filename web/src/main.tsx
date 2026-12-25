@@ -5,12 +5,13 @@ import { createClient } from '@supabase/supabase-js'
 import type { Session, SupabaseClient } from '@supabase/supabase-js'
 import { ProfileForm, SignIn } from './account'
 import { api, chatStream, errorMessage, money } from './api'
-import type { Cart, CartStatus, Order, Profile, Review, Trace } from './api'
+import type { Cart, CartStatus, CheckoutSettings, Order, Profile, Review, Trace } from './api'
 import './style.css'
 
 const checkLabels: Record<string, string> = {
   diet: 'Diet checked', listed_allergens: 'Catalog allergens checked',
   restaurant_open: 'Restaurant open', default_budget: 'Default budget checked',
+  approved_budget: 'Approved budget checked',
 }
 
 const suggestions = ['Find a vegetarian dessert under ₹250', 'Add Fruit Custard Special from Chaat Point 23']
@@ -176,10 +177,21 @@ function Ordering({ client, profile, onProfile }: {
       setReview(turn.review)
       if (turn.review) {
         const { destination, checkout_revision } = turn.review.summary
-        setCheckout({ checkout: { destination }, checkout_revision })
+        setCheckout(previous => ({
+          checkout: {
+            destination, order_limit: previous?.checkout.order_limit ?? null,
+            approved_budget: previous?.checkout.approved_budget ?? null,
+          },
+          checkout_revision,
+        }))
       }
       if (clearDraft) setDraft(current => current.trim() === message ? '' : current)
-      if (turn.order) setOrder(turn.order)
+      if (turn.order) {
+        setOrder(turn.order)
+        setCheckout(previous => previous && {
+          ...previous, checkout: { ...previous.checkout, approved_budget: null },
+        })
+      }
       if (turn.error === 'stale_preview') setError('The cart or delivery changed. Review it again.')
     } catch (error) {
       if (!abort.signal.aborted) {
@@ -256,6 +268,12 @@ function Ordering({ client, profile, onProfile }: {
               {cart.passed_checks.map(check => <li key={check}>{checkLabels[check] ?? check.replaceAll('_', ' ')}</li>)}
             </ul>
           </div>}
+          {checkout && <BudgetApproval client={client} settings={checkout.checkout}
+            budget={profile.budget} disabled={sending} onSave={settings => {
+              cartGeneration.current++
+              setReview(null)
+              setCheckout(previous => previous && { ...previous, checkout: settings })
+            }} />}
           {!!trace.length && <details className="tool-trace">
             <summary>Tool activity</summary>
             <ol>{trace.map((tool, index) => <li key={index}><code>{tool.name}</code>
@@ -276,6 +294,49 @@ function Ordering({ client, profile, onProfile }: {
       </details>
     </aside>
   </main>
+}
+
+function BudgetApproval({ client, settings, budget, disabled, onSave }: {
+  client: SupabaseClient; settings: CheckoutSettings; budget: number; disabled: boolean
+  onSave: (settings: CheckoutSettings) => void
+}) {
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const value = new FormData(event.currentTarget).get('approved_budget')
+    setSaving(true)
+    setError('')
+    try {
+      const response = await api(client, '/api/checkout/settings', {
+        method: 'PATCH', body: JSON.stringify({ approved_budget: value === '' ? null : Number(value) }),
+      })
+      onSave(await response.json())
+    } catch (error) {
+      setError(errorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <details className="tool-trace">
+    <summary>Budget for this order</summary>
+    <p>Saved budget {money(budget)}.
+      {settings.approved_budget !== null && ` Approved up to ${money(settings.approved_budget)} for this order.`}
+      {settings.order_limit !== null && ` Order limit ${money(settings.order_limit)}.`}
+    </p>
+    <form onSubmit={save}>
+      <label htmlFor="approved-budget">Higher budget in rupees</label>
+      <div className="form-row">
+        <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
+          max={Number.MAX_SAFE_INTEGER} step={1} key={settings.approved_budget ?? 'default'}
+          defaultValue={settings.approved_budget ?? ''} disabled={disabled || saving} />
+        <button className="secondary" disabled={disabled || saving}>Apply budget</button>
+      </div>
+      {error && <p className="error" role="alert">{error}</p>}
+    </form>
+  </details>
 }
 
 const root = createRoot(document.getElementById('root')!)

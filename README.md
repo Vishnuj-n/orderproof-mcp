@@ -11,7 +11,15 @@ uv sync --locked
 uv run --locked uvicorn twiggy_genie.app:app
 ```
 
-The local service needs no model API key or web login. Evaluation profiles, tokens, carts, and orders are stored in memory for the life of the server process.
+The local service needs no model API key or web login. By default, evaluation identities, carts, and orders live in memory for the life of the server process. Set `TWIGGY_DATABASE_URL` for restart-safe commerce.
+
+### Persist carts and orders in PostgreSQL
+
+Apply the [commerce migration](supabase/migrations/20261225000000_commerce_state.sql) to your PostgreSQL database and set `TWIGGY_DATABASE_URL` in the server environment. Use `uvicorn --env-file .env` when loading the value from `.env`. For an authorized Supabase database on an IPv4 network, use its shared pooler connection string with TLS. Keep the database URL out of browser settings, images, and logs. [Supabase connection options](https://supabase.com/docs/guides/database/connecting-to-postgres)
+
+Evaluation bearer tokens, carts, checkout settings, direct checkout approvals, and orders survive a process restart with PostgreSQL configured. Each customer has a separate state row. A placement consumes the approval, records the order, and clears the cart in one database transaction. Chat transcripts and the active approval displayed by Genie live in the current process. After a restart, choose **Review cart** to get a fresh chat approval.
+
+To run the persistence regression locally, apply the commerce migration to a disposable database and set `TWIGGY_TEST_DATABASE_URL` to its connection string. Run `uv run --locked pytest tests/test_mcp_http.py -k survive_restart`.
 
 ### React sign-in and delivery profiles
 
@@ -26,7 +34,7 @@ npm run build --prefix web
 uv run --locked uvicorn twiggy_genie.app:app --env-file .env
 ```
 
-Open `http://127.0.0.1:8000/`. Create an account, sign in, and save a delivery profile before opening the cart. Chat streams reply text and completed tool outcomes. The Order preview shows total, destination, and ETA. Direct Commerce API calls, MCP, and chat use the same cart for a signed-in customer. The profile persists across server restarts. Carts, orders, and chat turns currently live in one FastAPI worker's memory.
+Open `http://127.0.0.1:8000/`. Create an account, sign in, and save a delivery profile before opening the cart. Chat streams reply text and completed tool outcomes. The order preview shows total, destination, and ETA. Direct Commerce API calls, MCP, and chat use the same cart for a signed-in customer. Run one FastAPI worker to keep chat sessions and profile updates synchronized.
 
 To connect Inspector to this account, copy the MCP token from the signed-in header and paste it into Inspector's bearer field. Keep the token private. It can act on that cart until it expires. See the [Pune walkthrough](docs/demo.md#react-and-mcp-inspector) for the two-client checkout rehearsal.
 
@@ -88,7 +96,7 @@ Use the same bearer token on either interface to work with the same cart.
 
 Pass `dish_id` and an optional positive integer `quantity` when adding. The quantity defaults to one. For example, add `{"dish_id":"D0562"}`, then edit with `{"dish_id":"D0562","quantity":2}` to get a ₹200 subtotal before fees. Set `quantity` to zero to remove a dish. To replace a dish, include `replacement_dish_id` and the positive quantity to add of that replacement.
 
-Cart edits enforce catalog dietary restrictions, open status, and the default budget against the subtotal. A nonempty cart lists the completed checks in `passed_checks`. Refused edits preserve the cart and its revision. A cart holds dishes from one restaurant. Review the existing items and remove them before adding from a different restaurant.
+Cart edits enforce catalog dietary restrictions, open status, and spending limits against the subtotal. A nonempty cart lists the completed checks in `passed_checks`. Refused edits preserve the cart and its revision. A cart holds dishes from one restaurant. Review the existing items and remove them before adding from a different restaurant.
 
 ## Preview and place an order
 
@@ -104,7 +112,7 @@ Review the items, quantities, destination, estimated delivery time, and total in
 
 An order above ₹2,000 returns `result.kind` set to `additional_approval_required`. Review the summary again and submit the new confirmation ID after the second approval. A successful placement returns `result.kind` set to `placed` and clears the cart. Direct clients can verify that the approval sequence was followed. The service cannot verify who gave the approval.
 
-Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limit` in whole rupees. Send `{"order_limit":null}` to clear the explicit cap. The default budget still applies.
+Use `PATCH /api/checkout/settings` to update `destination` or set an `order_limit` in whole rupees. Send `{"order_limit":null}` to clear the explicit cap. To allow a higher budget for one order, use **Budget for this order** in the cart or send `{"approved_budget":300}` after customer approval. The order limit continues to apply. The higher budget expires when an order is placed or when the saved profile changes. Send `{"approved_budget":null}` to clear it sooner. A higher budget still requires a separate order preview and approval.
 
 ## Track or cancel an order
 

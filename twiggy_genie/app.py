@@ -65,6 +65,7 @@ from twiggy_genie.commerce import (
     Placement,
     PlaceOrderRequest,
 )
+from twiggy_genie.database import Database, DatabaseUnavailable
 from twiggy_genie.evaluation import (
     Diet,
     EvaluationCustomer,
@@ -178,7 +179,7 @@ def create_app(
     delivery_clock: Callable[[], float] = monotonic,
     supabase_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
-    customers = EvaluationCustomers()
+    customers: EvaluationCustomers
     accounts: SupabaseAccounts | None = None
     commerce: Commerce
     chat_controller: ChatController
@@ -186,7 +187,7 @@ def create_app(
     async def resolve_token(token: str) -> EvaluationCustomer | UUID | None:
         if not token:
             return None
-        customer = customers.authenticate(token)
+        customer = await run_in_threadpool(customers.authenticate, token)
         if customer is not None or accounts is None:
             return customer
         return await accounts.verify(token)
@@ -195,7 +196,7 @@ def create_app(
         async def verify_token(self, token: str) -> AccessToken | None:
             try:
                 identity = await resolve_token(token)
-            except (InvalidSession, SupabaseUnavailable):
+            except (DatabaseUnavailable, InvalidSession, SupabaseUnavailable):
                 return None
             if identity is None:
                 return None
@@ -229,17 +230,19 @@ def create_app(
         access_token = get_access_token()
         if not isinstance(access_token, CustomerAccessToken):
             raise ToolError("unauthorized: Supply a valid bearer token.")
-        if access_token.evaluation_customer is not None:
-            return await run_in_threadpool(action, access_token.evaluation_customer)
-        service = account_service()
-        async with service.customer_lock(access_token.owner):
-            try:
+        try:
+            if access_token.evaluation_customer is not None:
+                return await run_in_threadpool(action, access_token.evaluation_customer)
+            service = account_service()
+            async with service.customer_lock(access_token.owner):
                 customer = await service.customer(access_token.owner, access_token.token)
-            except (InvalidSession, SupabaseUnavailable) as error:
-                raise ToolError("account_unavailable: Verify your session and try again.") from error
-            if customer is None:
-                raise ToolError("profile_required: Save your profile to start ordering.")
-            return await run_in_threadpool(action, customer)
+                if customer is None:
+                    raise ToolError("profile_required: Save your profile to start ordering.")
+                return await run_in_threadpool(action, customer)
+        except (InvalidSession, SupabaseUnavailable) as error:
+            raise ToolError("account_unavailable: Verify your session and try again.") from error
+        except DatabaseUnavailable as error:
+            raise ToolError("storage_unavailable: Commerce storage is unavailable. Try again shortly.") from error
 
     @mcp.tool()
     async def search_restaurants(
@@ -341,10 +344,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal accounts, commerce, chat_controller
+        nonlocal accounts, commerce, chat_controller, customers
         catalog = Path(environ.get("TWIGGY_CATALOG_DIR", str(DEFAULT_CATALOG_DIR)))
         menus = await run_in_threadpool(load_menus, catalog)
-        commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock)
+        database_url = environ.get("TWIGGY_DATABASE_URL")
+        database = Database(database_url) if database_url else None
+        customers = EvaluationCustomers(database)
+        commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock, database=database)
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
@@ -435,6 +441,10 @@ def create_app(
     @app.exception_handler(SupabaseUnavailable)
     async def account_unavailable(_: Request, __: SupabaseUnavailable) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "Account service is unavailable."})
+
+    @app.exception_handler(DatabaseUnavailable)
+    async def storage_unavailable(_: Request, __: DatabaseUnavailable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "Commerce storage is unavailable."})
 
     @app.get("/api/auth/config")
     async def auth_config(response: Response) -> BrowserAuthConfig:
@@ -562,7 +572,7 @@ def create_app(
         return commerce.cancel_order(customer, order_id)
 
     @app.post("/api/eval/token")
-    async def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:
+    def issue_eval_token(profile: EvaluationProfile, response: Response) -> EvaluationToken:
         response.headers["Cache-Control"] = "no-store"
         return EvaluationToken(token=customers.issue(profile))
 

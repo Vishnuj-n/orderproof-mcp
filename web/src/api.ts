@@ -15,8 +15,11 @@ export type CartItem = { dish_id: string; name: string; quantity: number; unit_p
 export type Cart = {
   items: CartItem[]; subtotal: number; revision: number; passed_checks: string[]
 }
+export type CheckoutSettings = {
+  destination: string; order_limit: number | null; approved_budget: number | null
+}
 export type CartStatus = {
-  cart: Cart; checkout: { destination: string }; checkout_revision: number
+  cart: Cart; checkout: CheckoutSettings; checkout_revision: number
 }
 export type Review = {
   review_id: string

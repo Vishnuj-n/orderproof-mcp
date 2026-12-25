@@ -42,7 +42,8 @@ ambiguously, list the distinct prices and totals for the requested quantity. Say
 exceed the stated budget and ask one question before editing. If a quantity edit
 has no target in an empty cart, ask one question. Use update_cart to set a quantity, including
 when an apparent approval also requests an edit. A successful edit is automatically previewed.
-The application alone handles approval and ordering, including delivery settings. Never report
+If a cart edit exceeds the saved budget, tell the customer they can approve a higher amount
+in checkout settings and retry the edit. The application handles approval and ordering. Never report
 that an order was placed or try to change the delivery destination. Use preview_order when the
 customer asks to review an unchanged cart. Call one tool per round. Keep questions concise."""
 APPROVAL = re.compile(
@@ -54,7 +55,7 @@ EMPTY_CART_QUESTION = "Which dish would you like to add?"
 REFUSAL_EXPLANATIONS = {
     "allergen_conflict": "A dish conflicts with your listed allergens.",
     "diet_conflict": "A dish conflicts with your saved diet.",
-    "budget_exceeded": "The cart exceeds your saved budget.",
+    "budget_exceeded": "The cart exceeds your budget. Approve a higher amount for this order or reduce the total.",
     "order_limit_exceeded": "The cart exceeds your order limit.",
     "restaurant_closed": "The restaurant is closed.",
 }

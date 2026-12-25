@@ -118,13 +118,15 @@ def search_menus(
     customer: EvaluationCustomer,
     filters: RestaurantSearch,
     destination: str,
+    *,
+    budget_limit: int,
 ) -> SearchResults:
     city = customer.profile.city
     coordinates = customer.coordinates_for(destination)
     allergens = {canonical_allergen(tag) for tag in customer.profile.allergens}
     query = _words(filters.query or "")
     cuisine = (filters.cuisine or "").casefold()
-    max_price = customer.profile.budget
+    max_price = budget_limit
     if filters.max_price is not None:
         max_price = min(max_price, filters.max_price)
     restaurants: list[RestaurantMatch] = []

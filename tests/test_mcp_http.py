@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from os import environ
 from typing import Any
 from uuid import uuid4
 
@@ -92,6 +93,78 @@ async def mcp_client(base_url: str, token: str) -> AsyncIterator[ClientSession]:
 def test_eval_issues_fresh_credentials_for_identical_profiles(base_url: str) -> None:
     with httpx.Client(base_url=base_url) as client:
         assert issue_token(client) != issue_token(client)
+
+
+def test_budget_approval_applies_to_one_order_and_preserves_order_limit(base_url: str) -> None:
+    async def add(quantity: int) -> dict:
+        async with mcp_client(base_url, token) as client:
+            result = await client.call_tool("add_to_cart", {"dish_id": "D0562", "quantity": quantity})
+            return result.structured_content
+
+    with httpx.Client(base_url=base_url) as http:
+        token = issue_token(http, budget=150)
+        http.headers["Authorization"] = f"Bearer {token}"
+        assert asyncio.run(add(2))["code"] == "budget_exceeded"
+        http.patch("/api/checkout/settings", json={"order_limit": 200}).raise_for_status()
+        http.patch("/api/checkout/settings", json={"approved_budget": 300}).raise_for_status()
+
+        assert asyncio.run(add(3))["code"] == "order_limit_exceeded"
+        assert http.get("/api/cart").raise_for_status().json()["items"] == []
+        cart = asyncio.run(add(2))
+        assert cart["subtotal"] == 200
+        assert "approved_budget" in cart["passed_checks"]
+        preview = http.post("/api/orders/preview").raise_for_status().json()
+        assert preview["summary"]["order_limit"] == 200
+        assert http.get("/api/orders").raise_for_status().json() == []
+        approval = {"confirmation_id": preview["confirmation_id"]}
+        http.post("/api/orders", json=approval).raise_for_status()
+
+        assert asyncio.run(add(2))["code"] == "budget_exceeded"
+        checkout = http.get("/api/cart/status").raise_for_status().json()["checkout"]
+        assert checkout["approved_budget"] is None
+        assert checkout["order_limit"] == 200
+
+
+def test_cart_and_single_use_approval_survive_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from twiggy_genie.app import create_app
+
+    database_url = environ.get("TWIGGY_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("Set TWIGGY_TEST_DATABASE_URL to a disposable PostgreSQL database with migrations applied.")
+    monkeypatch.setenv("TWIGGY_DATABASE_URL", database_url)
+
+    with TestClient(create_app()) as first:
+        token = issue_token(first)
+        headers = {"Authorization": f"Bearer {token}"}
+        first.post("/api/cart/items", headers=headers, json={"dish_id": "D0562"}).raise_for_status()
+        preview = first.post("/api/orders/preview", headers=headers).raise_for_status().json()
+        approval = {"confirmation_id": preview["confirmation_id"]}
+
+    with (
+        TestClient(create_app(), headers=headers) as second,
+        TestClient(create_app(), headers=headers) as competitor,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        assert second.get("/api/cart").raise_for_status().json()["subtotal"] == 100
+        submissions = [pool.submit(client.post, "/api/orders", json=approval) for client in (second, competitor)]
+        placed, refused = sorted((attempt.result() for attempt in submissions), key=lambda reply: reply.status_code)
+        assert placed.status_code == 200
+        assert refused.status_code == 422
+        assert refused.json()["detail"]["code"] == "confirmation_used"
+        order = placed.json()["result"]
+        order_path = f"/api/orders/{order['order_id']}"
+        second.post(f"{order_path}/cancel").raise_for_status()
+
+    with TestClient(create_app(), headers=headers) as third:
+        assert third.get("/api/cart").raise_for_status().json()["items"] == []
+        retry = third.post("/api/orders", json=approval)
+        assert retry.status_code == 422
+        assert retry.json()["detail"]["code"] == "confirmation_used"
+        assert third.get("/api/orders").raise_for_status().json() == [
+            {**order, "status": "CANCELLED"}
+        ]
 
 
 def test_tracking_shows_each_delivery_status(base_url: str, order_clock: list[datetime]) -> None:
