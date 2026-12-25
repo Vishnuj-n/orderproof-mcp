@@ -22,6 +22,36 @@ SERVINGS = re.compile(
 EDIT_REQUEST = re.compile(
     r"\b(?:make it|set|change|increase|decrease|remove|delete|do kar do)\b", re.IGNORECASE
 )
+SWAP_REQUEST = re.compile(r"\b(?:swap|replace)\b", re.IGNORECASE)
+LESS_SPICY = re.compile(r"\b(?:less spicy|milder)\b", re.IGNORECASE)
+POLITE_REQUEST = r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
+DELEGATED_MEAL = re.compile(
+    POLITE_REQUEST + r"(?:order|get me)\s+(?:"
+    r"something\s+(?:spicy|mild)\b|"
+    r"a\s+(?:(?:light|jain|veg|vegetarian|eggetarian|nonveg|spicy|mild)\s+)*(?:meal|lunch|dinner)\b)",
+    re.IGNORECASE,
+)
+DISH_FOR_SERVINGS = re.compile(
+    rf"^(?P<dish>[\w -]+?)\s+for\s+(?:{COUNT})[.!]?$", re.IGNORECASE
+)
+ADD_REQUEST = re.compile(
+    POLITE_REQUEST + r"(?:add|order|get me|i (?:want|would like))\b|"
+    r"\b(?:chahiye|mangwa do|cart mein daal do)\b",
+    re.IGNORECASE,
+)
+NEGATED_WRITE = re.compile(
+    r"\b(?:don['’]t|do not|never)\s+(?:add|order|put|swap|replace)\b", re.IGNORECASE
+)
+
+
+def requested_servings_dish(message: str) -> str | None:
+    match = DISH_FOR_SERVINGS.fullmatch(message)
+    if match and len(dish_words(match["dish"])) >= 2 and not re.search(
+        r"\b(?:can|could|would|what|which|suggest|show|recommend|find|need|want|something)\b",
+        match["dish"], re.IGNORECASE,
+    ):
+        return match["dish"]
+    return None
 
 
 @dataclass(frozen=True)

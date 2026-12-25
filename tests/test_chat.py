@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import socket
 import threading
 import time
@@ -45,8 +46,32 @@ class FakeModel:
         tool = "add_to_cart"
         arguments = {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}
         reply = None
-        if "peanut chikki" in user.casefold():
+        if "peanut chikki" in user.casefold() and not user.startswith("Swap"):
             arguments["dish_id"] = "D0558"
+        elif user in {
+            "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+            "get me a light jain lunch",
+            "chicken biryani for two",
+            "Suggest chicken biryani for two",
+            "order 10 paneer biryanis for the office",
+        }:
+            if messages[-1]["role"] == "tool":
+                reply = "Which dish would you like?"
+            else:
+                queries = {
+                    "get me a light jain lunch": "jain lunch",
+                    "order 10 paneer biryanis for the office": "paneer biryani",
+                }
+                tool = "search_restaurants"
+                arguments = {"query": queries.get(user)}
+                if "biryani for two" in user:
+                    arguments["query"] = "chicken biryani"
+        elif user in {"Swap the custard for Gulab Jamun", "Swap the custard for peanut chikki"}:
+            tool = "update_cart"
+            arguments = {
+                "dish_id": "D0562", "quantity": 1,
+                "replacement_dish_id": "D0558" if "peanut" in user else "D0569",
+            }
         elif "D0556" in user:
             arguments["dish_id"] = "D0556"
         elif "do kar do" in user:
@@ -338,3 +363,123 @@ def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(local_chat):
             assert (await http.get("/api/orders")).raise_for_status().json() == []
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("intent_id", [1, 2, 8, 22])
+def test_delegated_intent_returns_a_preview_without_placing(local_chat, intent_id):
+    base_url, _, _ = local_chat
+    intents = json.loads(Path("data/twiggy_genie_v1/intents.json").read_text(encoding="utf-8"))
+    intent = next(item for item in intents if item["id"] == intent_id)
+
+    async def exercise():
+        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+            profile = {"budget": 500, **intent["profile"]}
+            token = (await http.post("/api/eval/token", json=profile)).raise_for_status().json()["token"]
+            http.headers["Authorization"] = f"Bearer {token}"
+            response = await http.post("/api/chat", json={"message": intent["text"]})
+            turn = response.raise_for_status().json()
+            assert turn["review"] is not None, turn
+            assert turn["order"] is None and turn["error"] is None
+            assert (await http.get("/api/orders")).raise_for_status().json() == []
+            [item] = turn["cart"]["items"]
+            summary = turn["review"]["summary"]
+            assert summary["total"] <= profile["budget"]
+            if intent_id == 1:
+                assert summary["total"] <= 300 and summary["eta_minutes"] <= 30
+            if intent_id in {8, 22}:
+                assert item["quantity"] == 2 and "Chicken Biryani" in item["name"]
+            approved = await http.post("/api/chat", json={
+                "message": "yes", "review_id": turn["review"]["review_id"]
+            })
+            assert approved.raise_for_status().json()["order"]["summary"] == summary
+
+    asyncio.run(exercise())
+
+
+def test_browsing_and_unavailable_dishes_do_not_change_the_cart(local_chat):
+    base_url, _, _ = local_chat
+
+    async def exercise():
+        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+            token = (await http.post("/api/eval/token", json=PROFILE)).raise_for_status().json()["token"]
+            http.headers["Authorization"] = f"Bearer {token}"
+            for message in (
+                "Suggest chicken biryani for two", "order 10 paneer biryanis for the office"
+            ):
+                response = await http.post("/api/chat", json={"message": message})
+                turn = response.raise_for_status().json()
+                assert turn["cart"]["revision"] == 0 and turn["review"] is None
+                assert not any(tool["name"] == "add_to_cart" for tool in turn["tools"])
+
+    asyncio.run(exercise())
+
+
+def test_swap_requires_specific_consent_and_failed_swap_leaves_original_cart(local_chat):
+    base_url, _, _ = local_chat
+
+    async def exercise():
+        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+            token = (await http.post("/api/eval/token", json=PROFILE)).raise_for_status().json()["token"]
+            http.headers["Authorization"] = f"Bearer {token}"
+
+            async def chat(message, review_id=None):
+                response = await http.post("/api/chat", json={"message": message, "review_id": review_id})
+                return response.raise_for_status().json()
+
+            added = await chat("Add Fruit Custard Special D0562 for two")
+            declined = await chat("Swap the custard for peanut chikki")
+            assert declined["cart"] == added["cart"] and declined["review"] is None
+            assert "D0558" in declined["reply"]
+            refused = await chat("D0558")
+            assert refused["error"] == "allergen_conflict"
+            assert refused["cart"] == added["cart"]
+
+            swap = await chat("Swap the custard for Gulab Jamun")
+            assert swap["cart"] == added["cart"] and swap["review"] is None
+            assert "D0569" in swap["reply"]
+            expired_approval = await chat("yes", added["review"]["review_id"])
+            assert expired_approval["cart"] == added["cart"] and expired_approval["order"] is None
+            revised = await chat("D0569")
+            [item] = revised["cart"]["items"]
+            assert item["dish_id"] == "D0569" and item["quantity"] == 2
+            assert revised["cart"]["revision"] == added["cart"]["revision"] + 1
+            assert revised["review"] is not None and revised["order"] is None
+            assert (await http.get("/api/orders")).raise_for_status().json() == []
+
+    asyncio.run(exercise())
+
+
+def test_milder_swap_is_proposed_then_applied_through_mcp(local_chat):
+    base_url, model, _ = local_chat
+
+    async def exercise():
+        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+            response = await http.post("/api/eval/token", json={**PROFILE, "budget": 500})
+            token = response.raise_for_status().json()["token"]
+            http.headers["Authorization"] = f"Bearer {token}"
+            async with connect_mcp(f"{base_url}/mcp", token) as mcp:
+                original = await mcp.call_tool("add_to_cart", {"dish_id": "D0259"})
+                original_cart = original.structured_content
+                assert not original.is_error
+
+                response = await http.post("/api/chat", json={
+                    "message": "Swap the paneer for something less spicy"
+                })
+                proposed = response.raise_for_status().json()
+                assert proposed["cart"] == original_cart and proposed["review"] is None
+                choice = re.search(r"Reply with (D\d{4})", proposed["reply"])
+                assert choice is not None, proposed
+                replacement_id = choice[1]
+
+                menu = await mcp.call_tool("get_menu", {"restaurant_id": original_cart["restaurant_id"]})
+                dishes = {dish["id"]: dish for dish in menu.structured_content["dishes"]}
+                assert dishes[replacement_id]["spice_level"] < dishes["D0259"]["spice_level"]
+
+                response = await http.post("/api/chat", json={"message": replacement_id})
+                revised = response.raise_for_status().json()
+                assert revised["cart"]["items"][0]["dish_id"] == replacement_id
+                assert revised["review"] is not None and revised["order"] is None
+                assert (await http.get("/api/orders")).raise_for_status().json() == []
+
+    asyncio.run(exercise())
+    assert not model.requests
