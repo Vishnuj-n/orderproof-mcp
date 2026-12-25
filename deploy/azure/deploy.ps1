@@ -77,11 +77,13 @@ az storage file upload-batch `
     --output none
 
 # 4. Container Apps Environment + link Azure Files share (read-only)
-Write-Host "4/6 Creating Container Apps environment '$EnvironmentName'..."
+# Use ConsumptionOnly (not Express, which does not support AzureFile mounts).
+Write-Host "4/6 Creating Container Apps environment '$EnvironmentName' (ConsumptionOnly)..."
 az containerapp env create `
     --name $EnvironmentName `
     --resource-group $ResourceGroup `
     --location $Location `
+    --environment-mode ConsumptionOnly `
     --output none
 
 Write-Host "5/6 Linking Azure Files share '$ShareName' (ReadOnly)..."
