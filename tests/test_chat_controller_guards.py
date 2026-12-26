@@ -6,6 +6,7 @@ from tests.helpers import (
     ScriptedModel,
     calls_completion,
     patch_in_memory_mcp,
+    requires_catalog,
     text_completion,
     tool_call_completion,
 )
@@ -32,6 +33,7 @@ def _run_controller_turn(
         return turn, model
 
 
+@requires_catalog
 def test_invalid_tool_error_categories(monkeypatch):
     multiple, multiple_model = _run_controller_turn(
         monkeypatch,
@@ -84,6 +86,7 @@ def test_invalid_tool_error_categories(monkeypatch):
     assert duplicate["error"] == "model_duplicate_tool_call"
 
 
+@requires_catalog
 def test_bounded_tool_arg_repair_succeeds_once(monkeypatch):
     turn, model = _run_controller_turn(
         monkeypatch,
@@ -111,6 +114,7 @@ def test_bounded_tool_arg_repair_succeeds_once(monkeypatch):
     assert repair_feedback["tool"] == "add_to_cart"
 
 
+@requires_catalog
 def test_bounded_tool_arg_repair_stops_after_one_retry_and_respects_budget(monkeypatch):
     exhausted, exhausted_model = _run_controller_turn(
         monkeypatch,
@@ -140,6 +144,7 @@ def test_bounded_tool_arg_repair_stops_after_one_retry_and_respects_budget(monke
     assert budget_capped["usage"]["requests"] == 1
 
 
+@requires_catalog
 def test_exact_dish_id_resolves_deterministically_when_model_guesses_wrong_restaurant(monkeypatch):
     turn, model = _run_controller_turn(
         monkeypatch,
@@ -163,6 +168,7 @@ def test_exact_dish_id_resolves_deterministically_when_model_guesses_wrong_resta
     assert "Fruit Custard Special" not in system_text
 
 
+@requires_catalog
 def test_multiple_tool_calls_recovers_once_and_disables_parallel(monkeypatch):
     turn, model = _run_controller_turn(
         monkeypatch,
@@ -201,6 +207,7 @@ def test_multiple_tool_calls_recovers_once_and_disables_parallel(monkeypatch):
     assert json.loads(tool_feedback[0]["content"])["code"] == "multiple_tool_calls"
 
 
+@requires_catalog
 def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(monkeypatch):
     model = ScriptedModel(
         [
@@ -245,6 +252,7 @@ def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(monkeypatch)
         assert http.get("/api/orders").raise_for_status().json() == []
 
 
+@requires_catalog
 def test_browsing_and_unavailable_dishes_do_not_change_the_cart(monkeypatch):
     model = ScriptedModel(
         [
@@ -266,6 +274,7 @@ def test_browsing_and_unavailable_dishes_do_not_change_the_cart(monkeypatch):
             assert not any(tool["name"] == "add_to_cart" for tool in turn["tools"])
 
 
+@requires_catalog
 def test_chat_spending_limit_syncs_with_commerce_order_limit(monkeypatch):
     monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
     monkeypatch.setenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")
@@ -284,6 +293,7 @@ def test_chat_spending_limit_syncs_with_commerce_order_limit(monkeypatch):
         assert refused.json()["detail"]["code"] == "order_limit_exceeded"
 
 
+@requires_catalog
 def test_chat_stream_logs_model_request_limit_error(monkeypatch, caplog):
     monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
     monkeypatch.setenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")
@@ -303,6 +313,7 @@ def test_chat_stream_logs_model_request_limit_error(monkeypatch, caplog):
         assert "Chat turn ended with error=model_request_limit" in caplog.text
 
 
+@requires_catalog
 def test_chat_has_no_request_limit_by_default(monkeypatch):
     monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
     monkeypatch.delenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", raising=False)
@@ -339,6 +350,7 @@ def test_create_model_client_supports_unified_llm_env_vars(tmp_path, monkeypatch
     assert str(client.base_url) == "https://example.openai.azure.com/openai/v1/"
 
 
+@requires_catalog
 def test_hinglish_quantity_edit_fallback_updates_and_previews(monkeypatch):
     model = ScriptedModel(
         [

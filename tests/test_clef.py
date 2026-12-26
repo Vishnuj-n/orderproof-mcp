@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion
 
-from tests.helpers import patch_in_memory_mcp
+from tests.helpers import patch_in_memory_mcp, requires_catalog
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.clef import (
@@ -238,6 +238,7 @@ def test_classify_turn_thresholds(answers, expected_action, expected_reason):
     asyncio.run(run_test())
 
 
+@requires_catalog
 def test_chat_controller_clef_gates_injection_ambiguity_and_outputs(monkeypatch):
     # 1. Seam 1 blocks prompt injection before calling the generative model
     inj_clef = FakeClefClient(
@@ -388,6 +389,7 @@ def test_chat_controller_clef_gates_injection_ambiguity_and_outputs(monkeypatch)
     assert turn5["cart"]["items"][0]["dish_id"] == "D0562"
 
 
+@requires_catalog
 def test_clef_fails_closed_on_missing_answers_and_error_envelopes(monkeypatch):
     with pytest.raises(ClefContractError):
         ClefResponse.from_payload({"success": False, "result": None})
@@ -482,6 +484,7 @@ def test_classify_turn_clarifies_low_confidence_out_of_scope_and_forwards_write_
     asyncio.run(run_checks())
 
 
+@requires_catalog
 def test_add_from_search_is_gated_by_clef_verify_write(monkeypatch):
     model = ScriptedModel(tool_name="search_restaurants", tool_args={"query": "Fruit Custard"})
 

@@ -4,14 +4,26 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx2
+import pytest
 import uvicorn
 from fastapi import FastAPI
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from openai.types.chat import ChatCompletion
+
+DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
+HAS_LOCAL_CATALOG = all(
+    (DEFAULT_CATALOG_DIR / name).is_file()
+    for name in ("restaurants.json", "dishes.json", "intents.json")
+)
+requires_catalog = pytest.mark.skipif(
+    not HAS_LOCAL_CATALOG,
+    reason="Local organizer catalog (data/twiggy_genie_v1) is not present",
+)
 
 
 @contextmanager

@@ -6,11 +6,19 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from tests.helpers import ScriptedModel, run_server, text_completion, tool_call_completion
+from tests.helpers import (
+    ScriptedModel,
+    requires_catalog,
+    run_server,
+    text_completion,
+    tool_call_completion,
+)
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.experiment import DEMO_CUSTARD, run
 from twiggy_genie.intent_eval import run_intents
+
+pytestmark = requires_catalog
 
 
 class _ExperimentModel:

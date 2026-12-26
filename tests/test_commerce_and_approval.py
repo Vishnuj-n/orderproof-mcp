@@ -7,11 +7,13 @@ import httpx
 import httpx2
 from jsonschema import validate
 
-from tests.helpers import ScriptedModel, run_server, tool_call_completion
+from tests.helpers import ScriptedModel, requires_catalog, run_server, tool_call_completion
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.experiment import APPROVE, DEMO_CUSTARD, PROFILE
 from twiggy_genie.mcp_client import connect_mcp
+
+pytestmark = requires_catalog
 
 WEB_TOKEN = "eyJ.local-signed-in-customer.test"
 WEB_OWNER = UUID("1f000000-0000-4000-8000-000000000001")
