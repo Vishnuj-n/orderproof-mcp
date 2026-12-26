@@ -1,6 +1,12 @@
 # Twiggy Genie
 
-Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and supports menu search and cart edits over authenticated MCP and HTTP. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, component responsibilities, MCP contract, and approval boundaries.
+Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and supports menu search and cart edits over authenticated MCP and HTTP. See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, component responsibilities, MCP contract, approval boundaries, data model, and key trade-offs.
+
+## Three-line submission description
+
+Twiggy Genie is a FastAPI + React food-ordering service over the 120-restaurant, 3,000-dish dataset with a Streamable HTTP MCP server (`/mcp`, 9 tools) and shared Commerce API (`/api/*`).
+All dietary, allergen, spending-limit, single-restaurant, >₹2,000 second-approval, and preview-bound checkout rules are enforced deterministically in server code, with untrusted catalog text sanitized before reaching the LLM.
+It supports isolated `POST /api/eval/token` evaluation identities, Supabase Auth + PostgreSQL persistence, Hinglish multi-turn cart edits, and reproducible experiment and 25+ intent evaluation harnesses.
 
 ## Feature status matrix
 
@@ -218,13 +224,15 @@ The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and m
 
 ## AI usage log
 
-- **Verified from repository artifacts**:
-  - `results/2026-12-23_1347_experiment_10_round3.json` and `results/2026-12-23_1356_experiment_10_round3-rerun.json`: Live `gemini-3.5-flash-lite` calls for the 6 chat cases and end-to-end demo (billing cost unverified / `null`).
-  - Historical provisional `intent_eval` run: Azure OpenAI (`42` model requests across 25 cases; billing cost unverified).
-- **Placeholders to complete before submission**:
-  - `[ ]` Development coding-assistant tools/models used during implementation.
-  - `[ ]` Reconciled provider billing/credit totals (Gemini / Azure OpenAI) if applicable.
-  - `[ ]` Post-fix 25-case `intent_eval` live run summary, if executed with explicit approval.
+- **Runtime models**:
+  - **Historical 10-case Round 3 runs** ([`2026-12-23_1347_experiment_10_round3.json`](results/2026-12-23_1347_experiment_10_round3.json), [`2026-12-23_1356_experiment_10_round3-rerun.json`](results/2026-12-23_1356_experiment_10_round3-rerun.json)): Gemini (`gemini-3.5-flash-lite` on free tier) for the 6 chat cases and demo. Gemini has no paid billing configured; free-tier rate limits prevented running the full 25+ intent suite on Gemini.
+  - **Current baselines & evaluations** ([`results/README.md`](results/README.md)): Azure OpenAI (`gpt-5.4-mini`) for the 10-case rerun (`10/10 pass, demo=fail` before the Hinglish cart-edit fix) and 35-intent single-turn baselines (`2026-12-26_1932_intent-eval_35_baseline.json`, `2026-12-26_2024_intent-eval_35_after25.json`). Provider billing cost is recorded as `null` in raw reports until reconciled against the Azure portal billing statement; token and request counts are logged per run.
+- **Coding assistants**: Antigravity / AI coding assistants were used for implementation, test authoring, evaluation harnesses, and documentation review, with all behavior verified against `pytest` and real Streamable HTTP MCP clients.
+
+## Attestation
+
+- All code, tests, evaluation reports, and documentation in this repository were built for the India AI Open Round 2 submission after 21 Dec, 12 AM IST.
+- All reported evaluation metrics, safety violation counts, and unavailable/unverified items in [results/README.md](results/README.md) reflect actual observed outputs without fabricated or extrapolated results, and git history has been checked for secrets.
 
 ## Verify
 

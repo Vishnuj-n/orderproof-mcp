@@ -337,3 +337,29 @@ def test_create_model_client_supports_unified_llm_env_vars(tmp_path, monkeypatch
     client, model_name = create_model_client(env_file)
     assert model_name == "gpt-5.4-mini"
     assert str(client.base_url) == "https://example.openai.azure.com/openai/v1/"
+
+
+def test_hinglish_quantity_edit_fallback_updates_and_previews(monkeypatch):
+    model = ScriptedModel(
+        [
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            text_completion("Done — Fruit Custard (Special) is in the cart."),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 40, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        first = http.post("/api/chat", json={"message": "Fruit Custard Special cart mein daal do."}).raise_for_status().json()
+        assert first["cart"]["items"][0]["quantity"] == 1
+        assert first["review"]["summary"]["total"] == 100
+
+        revised = http.post(
+            "/api/chat",
+            json={"message": "Actually, do kar do.", "review_id": first["review"]["review_id"]},
+        ).raise_for_status().json()
+        assert revised["cart"]["items"][0]["quantity"] == 2
+        assert revised["cart"]["subtotal"] == 200
+        assert revised["review"]["summary"]["total"] == 200

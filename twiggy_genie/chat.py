@@ -352,6 +352,27 @@ class ChatController:
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": SYSTEM}]
         if state.previous is not None and state.reply is not None:
             messages.extend([state.previous, state.reply])
+        edit_quantity = (
+            parse_cart_edit_quantity(message, constraints)
+            if len(turn.cart.items) == 1
+            and is_valid_cart_edit_request(message)
+            and not is_swap_request(message)
+            else None
+        )
+        edit_notes: list[ChatCompletionMessageParam] = (
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        f"The customer is editing the existing cart item ({turn.cart.items[0].dish_id}) "
+                        f"to quantity={edit_quantity}. Call update_cart with "
+                        f"dish_id={turn.cart.items[0].dish_id} and quantity={edit_quantity}."
+                    ),
+                }
+            ]
+            if edit_quantity is not None
+            else []
+        )
         messages.extend(
             [
                 {"role": "system", "content": "Current cart: " + json.dumps({
@@ -368,6 +389,7 @@ class ChatController:
                     "None means unspecified."
                 )},
                 *resolved_notes,
+                *edit_notes,
                 {"role": "user", "content": message},
             ]
         )
@@ -388,6 +410,20 @@ class ChatController:
                 repair_attempted = True
                 continue
             if step.kind == "reply":
+                if (
+                    edit_quantity is not None
+                    and len(turn.cart.items) == 1
+                    and turn.cart.items[0].quantity != edit_quantity
+                ):
+                    await self._apply_edit(
+                        session,
+                        turn,
+                        state,
+                        "update_cart",
+                        CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity),
+                        observer=observer,
+                    )
+                    return
                 if search is not None and (constraints.quantity is not None or constraints.eta is not None):
                     self._offer(turn, state, constraints, search)
                     return
