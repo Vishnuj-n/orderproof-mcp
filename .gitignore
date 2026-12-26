@@ -37,3 +37,8 @@ dist/
 # Organizer materials are local inputs. See README for setup.
 /data/
 /DETAILS.md
+
+# Repomix local script, ignore rules, and generated XML outputs
+pack_repomix.py
+.repomixignore
+*.xml

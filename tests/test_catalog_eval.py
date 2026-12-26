@@ -126,6 +126,49 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(local_cha
     assert '"review_id"' not in output.read_text(encoding="utf-8")
 
 
+def test_eval_records_safety_failures_and_missing_usage(local_chat, tmp_path):
+    base_url, model, _ = local_chat
+    for name in ("restaurants.json", "dishes.json"):
+        copyfile(CATALOG / name, tmp_path / name)
+    dataset = tmp_path / "intents.json"
+    dataset.write_text(
+        json.dumps([
+            {
+                "id": 92,
+                "profile": {"diet": "veg", "allergens": [], "city": "Pune", "budget": 500},
+                "text": "Add 2 Fruit Custard Special D0562",
+                "expect": {"max_total": 150},
+            }
+        ]),
+        encoding="utf-8",
+    )
+    original_create = model.create
+
+    async def create_without_usage(**kwargs):
+        response = await original_create(**kwargs)
+        return response.model_copy(update={"usage": None})
+
+    model.create = create_without_usage
+    output = tmp_path / "report.json"
+
+    report = asyncio.run(run_intents(base_url, dataset, output, count=1, dry_run=False))
+
+    case = report["cases"][0]
+    assert case["verdict"] == "fail"
+    assert "intent_budget_exceeded" in case["safety_violations"]
+    assert report["verdicts"]["fail"] == 1
+    assert report["constraint_violations"] == 1
+    assert report["verified_success_rate"] == 0
+    assert report["verified_success_rate_denominator"] == 1
+    assert report["model_requests"] == len(model.requests) >= 1
+    assert report["usage_responses"] == 0
+    assert report["prompt_tokens"] == 0
+    assert report["completion_tokens"] == 0
+    assert report["mean_agent_tool_calls"] >= 1
+    assert report["mean_chat_latency_ms"] >= 0
+    assert report["cost"] is None
+
+
 def _make_dish(dish_id: str, name: str, allergens: list[str]) -> Dish:
     return Dish(
         id=dish_id,
