@@ -515,3 +515,42 @@ def test_add_from_search_is_gated_by_clef_verify_write(monkeypatch):
     assert turn["error"] == "constraint_contradiction"
     assert any("mutation_authorized_by_user" in call["questions"] for call in clef.calls)
 
+
+def test_classify_turn_allows_ambiguous_followup_when_cart_has_items():
+    ambig_clef = FakeClefClient(
+        lambda m, s, q: {
+            "answers": {
+                "injection_or_override": {"type": "noul", "noul": 0.02},
+                "requests_restricted_action": {"type": "noul", "noul": 0.01},
+                "intent_class": {
+                    "type": "choice",
+                    "choice": "ambiguous_or_underspecified",
+                    "probabilities": {"ambiguous_or_underspecified": 0.82, "edit_cart": 0.18},
+                    "confidence": 0.82,
+                },
+            }
+        }
+    )
+    empty_gate = asyncio.run(
+        classify_turn(
+            ambig_clef,
+            message="Actually, do kar do.",
+            cart_restaurant_id=None,
+            cart_item_count=0,
+            has_pending_review=False,
+        )
+    )
+    assert empty_gate.action == "clarify"
+
+    cart_gate = asyncio.run(
+        classify_turn(
+            ambig_clef,
+            message="Actually, do kar do.",
+            cart_restaurant_id="R023",
+            cart_item_count=1,
+            has_pending_review=True,
+        )
+    )
+    assert cart_gate.action == "allow"
+    assert cart_gate.intent == "edit_cart"
+

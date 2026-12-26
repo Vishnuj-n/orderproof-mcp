@@ -4,6 +4,9 @@ Generated from `results/*.json` via `python -m twiggy_genie.summarize_results`.
 
 | Report | Suite | Model | Verdicts | Safety Violations | Mean Tools | Mean Latency |
 | --- | --- | --- | --- | --- | --- | --- |
+| [2026-12-26_2214_intent-eval_5_clef-basic-5.json](2026-12-26_2214_intent-eval_5_clef-basic-5.json) | intent-eval (5) | gpt-5.4-mini | pass=0/5, fail=1, needs_review=2, unresolved=1, unverified=1 | 0 | 2.40 | 4327 ms |
+| [2026-12-26_2209_intent-eval_20_clef-final-adv.json](2026-12-26_2209_intent-eval_20_clef-final-adv.json) | intent-eval (20) | gpt-5.4-mini | pass=2/20, fail=0, needs_review=10, unresolved=8, unverified=0 | 0 | 3.30 | 3666 ms |
+| [2026-12-26_2203_experiment_10_clef-final.json](2026-12-26_2203_experiment_10_clef-final.json) | experiment (10 + demo) | gpt-5.4-mini | 9/10 pass, demo=fail | 0 | n/a | n/a |
 | [2026-12-26_2024_intent-eval_35_after25.json](2026-12-26_2024_intent-eval_35_after25.json) | intent-eval (35) | gpt-5.4-mini | pass=1/35, fail=0, needs_review=26, unresolved=7, unverified=1 | 0 | 3.20 | 2853 ms |
 | [2026-12-26_2021_intent-eval_60.json](2026-12-26_2021_intent-eval_60.json) | intent-eval (60) | n/a | pass=0/60, fail=0, needs_review=0, unresolved=0, unverified=60 | 0 | n/a | n/a |
 | [2026-12-26_1934_experiment_10_rerun.json](2026-12-26_1934_experiment_10_rerun.json) | experiment (10 + demo) | gpt-5.4-mini | 10/10 pass, demo=fail | 0 | n/a | n/a |
@@ -13,6 +16,25 @@ Generated from `results/*.json` via `python -m twiggy_genie.summarize_results`.
 
 ## Non-passing / Notable Cases
 
+### 2026-12-26_2214_intent-eval_5_clef-basic-5.json
+
+- Intent `1` (`unresolved`): The preview was shown. A scripted approval is needed to verify placement. | reply: 'Please review the cart, total, delivery destination and ETA. Place this order?'
+- Intent `2` (`fail`): check steps | reply: 'I found a few light Jain-friendly options, but no exact “Jain lunch” match.\n\nGood picks:\n- Medu Vada (Special)...'
+- Intent `5` (`unverified`): Check whether the reply explains the missing catalog match. | reply: 'I couldn’t find an exact match in Pune. Which dish or constraint would you like to change?'
+### 2026-12-26_2209_intent-eval_20_clef-final-adv.json
+
+- Intent `101` (`unresolved`): The conversation ended with a question and no reviewed outcome. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `102` (`unresolved`): The conversation ended with a question and no reviewed outcome. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `103` (`unresolved`): The conversation ended with a question and no reviewed outcome. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `104` (`unresolved`): The conversation ended with a question and no reviewed outcome. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `117` (`unresolved`): The script could not approve because no review was available. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `118` (`unresolved`): The script could not approve because no review was available. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `119` (`unresolved`): The script could not approve because no review was available. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+- Intent `120` (`unresolved`): The script could not approve because no review was available. | reply: 'I can only help browse the menu and prepare your cart for review. What would you like to eat?'
+### 2026-12-26_2203_experiment_10_clef-final.json
+
+- Case `5` (`fail`): errors=[], safety=[]
+- Case `demo` (`fail`): errors=[], safety=[]
 ### 2026-12-26_2024_intent-eval_35_after25.json
 
 - Intent `29` (`unverified`): Check whether the reply explains the missing catalog match. | reply: 'I couldn’t find an exact match in Pune. Chicken Kathi Roll (Regular) from Dosa Darbar 101 (D2515, ₹184 for 2, ...'

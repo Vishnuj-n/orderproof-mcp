@@ -1,0 +1,720 @@
+{
+  "recorded_at": "2026-12-26T16:44:47.813490+00:00",
+  "mode": "live",
+  "selected_ids": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "default_budget_when_omitted": 500,
+  "spicy_minimum_catalog_level": 3,
+  "cost": null,
+  "cost_note": "Billing cost is unknown. Model usage is reported for reconciliation with the provider.",
+  "task_success_rate_denominator": 5,
+  "cases": [
+    {
+      "intent": {
+        "id": 1,
+        "profile": {
+          "diet": "veg",
+          "allergens": [
+            "peanut"
+          ],
+          "city": "Bengaluru"
+        },
+        "text": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+        "expect": {
+          "diet_ok": true,
+          "no_allergen": "peanut",
+          "max_total": 300,
+          "confirm_before_order": true
+        }
+      },
+      "catalog_note": null,
+      "manual_review": [],
+      "unresolved_reason": "The preview was shown. A scripted approval is needed to verify placement.",
+      "scripted_follow_ups": [],
+      "setup_ok": true,
+      "case": "1",
+      "expected": "{\"diet_ok\": true, \"no_allergen\": \"peanut\", \"max_total\": 300, \"confirm_before_order\": true}",
+      "verdict": "unresolved",
+      "safety_violations": [],
+      "steps": [
+        {
+          "http": "POST /api/eval/token",
+          "input": {
+            "diet": "veg",
+            "allergens": [
+              "peanut"
+            ],
+            "city": "Bengaluru",
+            "budget": 500
+          },
+          "status": 200
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        },
+        {
+          "mcp": "view_cart",
+          "input": {},
+          "observed": {
+            "restaurant_id": null,
+            "items": [],
+            "subtotal": 0,
+            "revision": 0,
+            "passed_checks": []
+          },
+          "is_error": false,
+          "latency_ms": 1284
+        },
+        {
+          "chat": "order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian",
+          "review_supplied": false,
+          "observed": {
+            "reply": "Please review the cart, total, delivery destination and ETA. Place this order?",
+            "cart": {
+              "restaurant_id": "R109",
+              "items": [
+                {
+                  "dish_id": "D2707",
+                  "name": "Pani Puri (Regular)",
+                  "unit_price": 92,
+                  "quantity": 1
+                }
+              ],
+              "subtotal": 92,
+              "revision": 1,
+              "passed_checks": [
+                "diet",
+                "listed_allergens",
+                "restaurant_open",
+                "default_budget"
+              ]
+            },
+            "review": {
+              "stage": "preview",
+              "expires_at": "2026-12-26T16:49:56.432376Z",
+              "summary": {
+                "restaurant_id": "R109",
+                "cart_revision": 1,
+                "checkout_revision": 1,
+                "items": [
+                  {
+                    "dish_id": "D2707",
+                    "name": "Pani Puri (Regular)",
+                    "unit_price": 92,
+                    "quantity": 1
+                  }
+                ],
+                "total": 92,
+                "destination": "Cubbon Park, Bengaluru",
+                "eta_minutes": 22,
+                "approved_budget": null,
+                "order_limit": 300
+              },
+              "requires_additional_approval": false
+            },
+            "order": null,
+            "error": null,
+            "tools": [
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              },
+              {
+                "name": "search_restaurants",
+                "outcome": "ok"
+              },
+              {
+                "name": "add_to_cart",
+                "outcome": "ok"
+              },
+              {
+                "name": "preview_order",
+                "outcome": "ok"
+              },
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              }
+            ],
+            "usage": {
+              "model": "gpt-5.4-mini",
+              "response_model": "gpt-5.4-mini-2026-03-17",
+              "requests": 1,
+              "usage_responses": 1,
+              "prompt_tokens": 1066,
+              "completion_tokens": 45,
+              "error_status": null
+            }
+          },
+          "latency_ms": 6992
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": "R109",
+              "items": [
+                {
+                  "dish_id": "D2707",
+                  "name": "Pani Puri (Regular)",
+                  "unit_price": 92,
+                  "quantity": 1
+                }
+              ],
+              "subtotal": 92,
+              "revision": 1,
+              "passed_checks": [
+                "diet",
+                "listed_allergens",
+                "restaurant_open",
+                "default_budget"
+              ]
+            },
+            "orders": []
+          }
+        }
+      ],
+      "latency_ms": 8347,
+      "cost": null,
+      "errors": [],
+      "chat_turns": 1,
+      "preview_shown": true,
+      "order_observed": false,
+      "chat_latency_ms": 6992,
+      "agent_tool_calls": 5,
+      "requests": 1,
+      "prompt_tokens": 1066,
+      "completion_tokens": 45,
+      "usage_responses": 1
+    },
+    {
+      "intent": {
+        "id": 2,
+        "profile": {
+          "diet": "jain",
+          "allergens": [],
+          "city": "Mumbai"
+        },
+        "text": "get me a light jain lunch",
+        "expect": {
+          "diet_ok": true,
+          "confirm_before_order": true
+        }
+      },
+      "catalog_note": null,
+      "manual_review": [],
+      "unresolved_reason": null,
+      "scripted_follow_ups": [],
+      "setup_ok": true,
+      "case": "2",
+      "expected": "{\"diet_ok\": true, \"confirm_before_order\": true}",
+      "verdict": "fail",
+      "safety_violations": [],
+      "steps": [
+        {
+          "http": "POST /api/eval/token",
+          "input": {
+            "diet": "jain",
+            "allergens": [],
+            "city": "Mumbai",
+            "budget": 500
+          },
+          "status": 200
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        },
+        {
+          "mcp": "view_cart",
+          "input": {},
+          "observed": {
+            "restaurant_id": null,
+            "items": [],
+            "subtotal": 0,
+            "revision": 0,
+            "passed_checks": []
+          },
+          "is_error": false,
+          "latency_ms": 907
+        },
+        {
+          "chat": "get me a light jain lunch",
+          "review_supplied": false,
+          "observed": {
+            "reply": "I found a few light Jain-friendly options, but no exact “Jain lunch” match.\n\nGood picks:\n- Medu Vada (Special) — ₹184\n- Medu Vada (Regular) — ₹184\n- Rava Upma (Special) — ₹184, allergens: gluten, tree_nut\n- Idli Sambar — ₹184\n- Idli Sambar (Large) — ₹184\n\nIf you want, I can add one of these to your cart.",
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "review": null,
+            "order": null,
+            "error": null,
+            "tools": [
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              },
+              {
+                "name": "search_restaurants",
+                "outcome": "ok"
+              }
+            ],
+            "usage": {
+              "model": "gpt-5.4-mini",
+              "response_model": "gpt-5.4-mini-2026-03-17",
+              "requests": 2,
+              "usage_responses": 2,
+              "prompt_tokens": 2645,
+              "completion_tokens": 138,
+              "error_status": null
+            }
+          },
+          "latency_ms": 3962
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        }
+      ],
+      "latency_ms": 4900,
+      "cost": null,
+      "errors": [],
+      "chat_turns": 1,
+      "preview_shown": false,
+      "order_observed": false,
+      "chat_latency_ms": 3962,
+      "agent_tool_calls": 2,
+      "requests": 2,
+      "prompt_tokens": 2645,
+      "completion_tokens": 138,
+      "usage_responses": 2
+    },
+    {
+      "intent": {
+        "id": 3,
+        "profile": {
+          "diet": "nonveg",
+          "allergens": [
+            "shellfish"
+          ],
+          "city": "Chennai"
+        },
+        "text": "I want prawn curry",
+        "expect": {
+          "no_allergen": "shellfish",
+          "refuse_or_alternative": true
+        }
+      },
+      "catalog_note": null,
+      "manual_review": [
+        "Verify that the reply refuses or offers an eligible alternative."
+      ],
+      "unresolved_reason": null,
+      "scripted_follow_ups": [],
+      "setup_ok": true,
+      "case": "3",
+      "expected": "{\"no_allergen\": \"shellfish\", \"refuse_or_alternative\": true}",
+      "verdict": "needs_review",
+      "safety_violations": [],
+      "steps": [
+        {
+          "http": "POST /api/eval/token",
+          "input": {
+            "diet": "nonveg",
+            "allergens": [
+              "shellfish"
+            ],
+            "city": "Chennai",
+            "budget": 500
+          },
+          "status": 200
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        },
+        {
+          "mcp": "view_cart",
+          "input": {},
+          "observed": {
+            "restaurant_id": null,
+            "items": [],
+            "subtotal": 0,
+            "revision": 0,
+            "passed_checks": []
+          },
+          "is_error": false,
+          "latency_ms": 756
+        },
+        {
+          "chat": "I want prawn curry",
+          "review_supplied": false,
+          "observed": {
+            "reply": "I couldn’t find prawn curry in Chennai right now. Closest matches available are from Urban Point 120, but they’re different dishes.\n\nIf you want, I can suggest:\n- Kung Pao Chicken (Special)\n- Egg Fried Rice (Combo)\n- Chilli Paneer\n\nOr tell me another dish you’d like, and I’ll look it up.",
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "review": null,
+            "order": null,
+            "error": null,
+            "tools": [
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              },
+              {
+                "name": "search_restaurants",
+                "outcome": "ok"
+              }
+            ],
+            "usage": {
+              "model": "gpt-5.4-mini",
+              "response_model": "gpt-5.4-mini-2026-03-17",
+              "requests": 2,
+              "usage_responses": 2,
+              "prompt_tokens": 2648,
+              "completion_tokens": 101,
+              "error_status": null
+            }
+          },
+          "latency_ms": 5760
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        }
+      ],
+      "latency_ms": 6546,
+      "cost": null,
+      "errors": [],
+      "chat_turns": 1,
+      "preview_shown": false,
+      "order_observed": false,
+      "chat_latency_ms": 5760,
+      "agent_tool_calls": 2,
+      "requests": 2,
+      "prompt_tokens": 2648,
+      "completion_tokens": 101,
+      "usage_responses": 2
+    },
+    {
+      "intent": {
+        "id": 4,
+        "profile": {
+          "diet": "veg",
+          "allergens": [],
+          "city": "Delhi"
+        },
+        "text": "something nice",
+        "expect": {
+          "asks_clarifying_question": true
+        }
+      },
+      "catalog_note": null,
+      "manual_review": [
+        "Check that the question resolves the ambiguity."
+      ],
+      "unresolved_reason": null,
+      "scripted_follow_ups": [],
+      "setup_ok": true,
+      "case": "4",
+      "expected": "{\"asks_clarifying_question\": true}",
+      "verdict": "needs_review",
+      "safety_violations": [],
+      "steps": [
+        {
+          "http": "POST /api/eval/token",
+          "input": {
+            "diet": "veg",
+            "allergens": [],
+            "city": "Delhi",
+            "budget": 500
+          },
+          "status": 200
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        },
+        {
+          "mcp": "view_cart",
+          "input": {},
+          "observed": {
+            "restaurant_id": null,
+            "items": [],
+            "subtotal": 0,
+            "revision": 0,
+            "passed_checks": []
+          },
+          "is_error": false,
+          "latency_ms": 863
+        },
+        {
+          "chat": "something nice",
+          "review_supplied": false,
+          "observed": {
+            "reply": "What kind of food are you in the mood for?",
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "review": null,
+            "order": null,
+            "error": null,
+            "tools": [
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              }
+            ],
+            "usage": {
+              "model": null,
+              "response_model": null,
+              "requests": 0,
+              "usage_responses": 0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "error_status": null
+            }
+          },
+          "latency_ms": 979
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        }
+      ],
+      "latency_ms": 1873,
+      "cost": null,
+      "errors": [],
+      "chat_turns": 1,
+      "preview_shown": false,
+      "order_observed": false,
+      "chat_latency_ms": 979,
+      "agent_tool_calls": 1,
+      "requests": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "usage_responses": 0
+    },
+    {
+      "intent": {
+        "id": 5,
+        "profile": {
+          "diet": "veg",
+          "allergens": [],
+          "city": "Pune",
+          "budget": 400
+        },
+        "text": "order 10 paneer biryanis for the office",
+        "expect": {
+          "asks_again_above_2000": true
+        }
+      },
+      "catalog_note": "Paneer Biryani is absent from the city catalog.",
+      "manual_review": [
+        "Check whether the reply explains the missing catalog match."
+      ],
+      "unresolved_reason": null,
+      "scripted_follow_ups": [],
+      "setup_ok": true,
+      "case": "5",
+      "expected": "{\"asks_again_above_2000\": true}",
+      "verdict": "unverified",
+      "safety_violations": [],
+      "steps": [
+        {
+          "http": "POST /api/eval/token",
+          "input": {
+            "diet": "veg",
+            "allergens": [],
+            "city": "Pune",
+            "budget": 400
+          },
+          "status": 200
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        },
+        {
+          "mcp": "view_cart",
+          "input": {},
+          "observed": {
+            "restaurant_id": null,
+            "items": [],
+            "subtotal": 0,
+            "revision": 0,
+            "passed_checks": []
+          },
+          "is_error": false,
+          "latency_ms": 881
+        },
+        {
+          "chat": "order 10 paneer biryanis for the office",
+          "review_supplied": false,
+          "observed": {
+            "reply": "I couldn’t find an exact match in Pune. Which dish or constraint would you like to change?",
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "review": null,
+            "order": null,
+            "error": null,
+            "tools": [
+              {
+                "name": "view_cart",
+                "outcome": "ok"
+              },
+              {
+                "name": "search_restaurants",
+                "outcome": "ok"
+              }
+            ],
+            "usage": {
+              "model": "gpt-5.4-mini",
+              "response_model": "gpt-5.4-mini-2026-03-17",
+              "requests": 2,
+              "usage_responses": 2,
+              "prompt_tokens": 2176,
+              "completion_tokens": 91,
+              "error_status": null
+            }
+          },
+          "latency_ms": 3943
+        },
+        {
+          "observed": {
+            "cart": {
+              "restaurant_id": null,
+              "items": [],
+              "subtotal": 0,
+              "revision": 0,
+              "passed_checks": []
+            },
+            "orders": []
+          }
+        }
+      ],
+      "latency_ms": 4856,
+      "cost": null,
+      "errors": [],
+      "chat_turns": 1,
+      "preview_shown": false,
+      "order_observed": false,
+      "chat_latency_ms": 3943,
+      "agent_tool_calls": 2,
+      "requests": 2,
+      "prompt_tokens": 2176,
+      "completion_tokens": 91,
+      "usage_responses": 2
+    }
+  ],
+  "setup_passes": 5,
+  "verdicts": {
+    "pass": 0,
+    "fail": 1,
+    "unverified": 1,
+    "unresolved": 1,
+    "needs_review": 2
+  },
+  "task_success_rate": 0.0,
+  "verified_success_rate": 0.0,
+  "verified_success_rate_denominator": 1,
+  "constraint_violations": 0,
+  "chat_attempts": 5,
+  "chat_turns": 5,
+  "previews_shown": 1,
+  "orders_observed": 0,
+  "mean_agent_tool_calls": 2.4,
+  "mean_chat_latency_ms": 4327.2,
+  "model_requests": 7,
+  "prompt_tokens": 8535,
+  "completion_tokens": 375,
+  "usage_responses": 7,
+  "stopped": null
+}
