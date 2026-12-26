@@ -93,12 +93,14 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(tmp_path)
 
     model = ScriptedModel(
         [
-            # intent 8 ("chicken biryani for two" -> search_restaurants -> follow-up question)
-            tool_call_completion("search_restaurants", {"query": "chicken biryani"}),
+            # intent 5 ("order 10 paneer biryanis for the office" -> 2 requests)
+            tool_call_completion("search_restaurants", {"query": "paneer biryani"}),
             text_completion("Which dish would you like?"),
+            # intent 8 ("chicken biryani for two" in Mumbai -> 1 request: search_restaurants)
+            tool_call_completion("search_restaurants", {"query": "chicken biryani"}),
             # intent 11 ("Add Fruit Custard Special D0562 for two")
             tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
-            # intent 13
+            # intent 13 ("a dessert under 150" in Bengaluru)
             tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
             # intent 91 ("Add 21 Fruit Custard Special D0562")
             tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
