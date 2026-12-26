@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createClient } from '@supabase/supabase-js'
 import type { Session, SupabaseClient } from '@supabase/supabase-js'
@@ -18,11 +18,75 @@ const suggestions = ['Find a vegetarian dessert under ₹250', 'Add Fruit Custar
 
 type Message = { role: 'customer' | 'genie'; text: string }
 
-function Header({ children }: { children?: React.ReactNode }) {
-  return <header className="header"><div className="header-inner">
-    <div className="brand"><span className="brand-mark" aria-hidden="true">t</span>Twiggy Genie</div>
-    {children}
-  </div></header>
+function renderInline(text: string): ReactNode[] {
+  const parts: ReactNode[] = []
+  const pattern = /\*\*([^*]+)\*\*/g
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) parts.push(text.slice(lastIndex, match.index))
+    parts.push(<strong key={match.index}>{match[1]}</strong>)
+    lastIndex = pattern.lastIndex
+  }
+  if (lastIndex < text.length) parts.push(text.slice(lastIndex))
+  return parts
+}
+
+function MessageContent({ text }: { text: string }) {
+  const lines = text.split('\n')
+  const blocks: ReactNode[] = []
+  let listItems: string[] = []
+  let paragraphLines: string[] = []
+
+  const flushParagraph = (key: string) => {
+    if (!paragraphLines.length) return
+    blocks.push(<p key={key}>{renderInline(paragraphLines.join('\n'))}</p>)
+    paragraphLines = []
+  }
+
+  const flushList = (key: string) => {
+    if (!listItems.length) return
+    blocks.push(
+      <ul className="message-list" key={key}>
+        {listItems.map((item, idx) => <li key={idx}>{renderInline(item)}</li>)}
+      </ul>,
+    )
+    listItems = []
+  }
+
+  lines.forEach((rawLine, index) => {
+    const trimmed = rawLine.trim()
+    if (!trimmed) {
+      flushParagraph(`p-${index}`)
+      flushList(`ul-${index}`)
+      return
+    }
+    if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+      flushParagraph(`p-${index}`)
+      listItems.push(trimmed.slice(2))
+      return
+    }
+    flushList(`ul-${index}`)
+    paragraphLines.push(trimmed)
+  })
+  flushParagraph('p-end')
+  flushList('ul-end')
+
+  return <div className="message-body">{blocks}</div>
+}
+
+function Header({ children }: { children?: ReactNode }) {
+  return (
+    <header className="header">
+      <div className="header-inner">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">t</span>
+          Twiggy Genie
+        </div>
+        {children}
+      </div>
+    </header>
+  )
 }
 
 function App({ client }: { client: SupabaseClient }) {
@@ -35,7 +99,7 @@ function App({ client }: { client: SupabaseClient }) {
     return () => data.subscription.unsubscribe()
   }, [client])
 
-  if (session === undefined) return <><Header /><main className="account-page">Opening Twiggy Genie…</main></>
+  if (session === undefined) return <><Header /><main className="account-page"><p className="muted">Opening Twiggy Genie…</p></main></>
   if (!session) return <><Header /><SignIn client={client} /></>
   return <Customer key={session.user.id} client={client} email={session.user.email ?? ''} />
 }
@@ -44,6 +108,7 @@ function Customer({ client, email }: { client: SupabaseClient; email: string }) 
   const [profile, setProfile] = useState<Profile | null | undefined>(undefined)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
+  const [copied, setCopied] = useState(false)
   const [load, setLoad] = useState(0)
 
   useEffect(() => {
@@ -69,26 +134,34 @@ function Customer({ client, email }: { client: SupabaseClient; email: string }) 
       const { data, error } = await client.auth.getSession()
       if (error || !data.session) throw new Error('Sign in again to connect Inspector.')
       await navigator.clipboard.writeText(data.session.access_token)
+      setCopied(true)
       setStatus('MCP token copied. Paste it into Inspector’s bearer token field.')
+      window.setTimeout(() => setCopied(false), 2000)
     } catch (error) {
       setError(errorMessage(error))
     }
   }
 
   return <>
-    <Header><div className="account-actions">
-      <span className="email">{email}</span>
-      {profile && <button type="button" className="secondary" onClick={copyBearer}>Copy MCP token</button>}
-      <button type="button" className="secondary" onClick={signOut}>Sign out</button>
-    </div></Header>
-    {error && <p className="account-notice error" role="alert">{error}</p>}
-    {status && <p className="account-notice" role="status">{status}</p>}
+    <Header>
+      <div className="account-actions">
+        {email && <span className="email-pill" title={email}>{email}</span>}
+        {profile && <button type="button" className="secondary" onClick={copyBearer}>
+          {copied ? 'Token copied' : 'Copy MCP token'}
+        </button>}
+        <button type="button" className="ghost-button" onClick={signOut}>Sign out</button>
+      </div>
+    </Header>
+    {error && <div className="account-notice"><p className="notice-banner error" role="alert">{error}</p></div>}
+    {status && <div className="account-notice"><p className="notice-banner" role="status">{status}</p></div>}
     {profile === undefined && <main className="account-page">
       {error ? <button type="button" className="secondary" onClick={() => { setError(''); setLoad(load + 1) }}>Retry</button>
-        : <p role="status">Loading your profile…</p>}
+        : <p className="muted" role="status">Loading your profile…</p>}
     </main>}
     {profile === null && <main className="account-page"><section className="panel account-card">
-      <h1>Set up your profile</h1><ProfileForm client={client} profile={null} onSave={setProfile} />
+      <h1>Set up your profile</h1>
+      <p className="muted">Choose your city, diet, and default spending limit before ordering.</p>
+      <ProfileForm client={client} profile={null} onSave={setProfile} />
     </section></main>}
     {profile && <Ordering client={client} profile={profile} onProfile={setProfile} />}
   </>
@@ -239,20 +312,25 @@ function Ordering({ client, profile, onProfile }: {
 
   return <main className="workspace">
     <section className="panel chat" aria-labelledby="chat-heading">
-      <div className="panel-heading"><h1 id="chat-heading">Chat with Genie</h1></div>
+      <div className="panel-heading">
+        <h1 id="chat-heading">Chat with Genie</h1>
+        <span className="panel-subtitle">{profile.city} · Budget {money(profile.budget)}</span>
+      </div>
       <div className="transcript" ref={transcript} role="log" aria-label="Chat messages">
         {!messages.length && <div className="start-chat">
           <h2>What would you like to order?</h2>
+          <p>Ask for dishes by budget, diet, or restaurant, or start with a quick prompt.</p>
           <div className="suggestions">{suggestions.map(message =>
-            <button type="button" className="secondary" key={message} onClick={() => void send(message)}>{message}</button>
+            <button type="button" className="suggestion-chip" key={message} onClick={() => void send(message)}>{message}</button>
           )}</div>
         </div>}
-        {messages.map((message, index) => <p key={index} className={`message ${message.role}`}>
-          <span className="sr-only">{message.role === 'genie' ? 'Genie' : 'You'} </span>{message.text}
-        </p>)}
+        {messages.map((message, index) => <div key={index} className={`message ${message.role}`}>
+          <span className="sr-only">{message.role === 'genie' ? 'Genie' : 'You'} </span>
+          <MessageContent text={message.text} />
+        </div>)}
         {sending && (streamedReply
-          ? <p className="message genie" aria-live="off">{streamedReply}</p>
-          : <p className="message genie muted">Genie is working…</p>)}
+          ? <div className="message genie" aria-live="off"><MessageContent text={streamedReply} /></div>
+          : <div className="message genie typing-indicator">Genie is working…</div>)}
       </div>
       <form className="composer" onSubmit={onSubmit}>
         {error && <p className="error" role="alert">{error}</p>}
@@ -265,7 +343,12 @@ function Ordering({ client, profile, onProfile }: {
     </section>
     <aside className="sidebar">
       <section className="panel cart" aria-labelledby="cart-heading">
-        <div className="panel-heading"><h2 id="cart-heading">Your cart</h2></div>
+        <div className="panel-heading">
+          <h2 id="cart-heading">Your cart</h2>
+          {cart && !!cart.items.length && <span className="panel-subtitle">
+            {cart.items.reduce((sum, item) => sum + item.quantity, 0)} items
+          </span>}
+        </div>
         <div className="panel-body">
           {cartError && <p className="error" role="alert">{cartError}</p>}
           {cart && !cart.items.length && <p className="muted">Your cart is empty.</p>}
@@ -295,7 +378,7 @@ function Ordering({ client, profile, onProfile }: {
           </div>}
           {checkout && <BudgetApproval settings={checkout.checkout} budget={profile.budget}
             disabled={sending || savingBudget} onSave={saveBudget} />}
-          {!!trace.length && <details className="tool-trace">
+          {!!trace.length && <details className="accordion tool-trace">
             <summary>Tool activity</summary>
             <ol>{trace.map((tool, index) => <li key={index}><code>{tool.name}</code>
               <span>{tool.outcome.replaceAll('_', ' ')}</span></li>)}</ol>
@@ -306,12 +389,14 @@ function Ordering({ client, profile, onProfile }: {
         <h2>Order placed</h2><p>{order.summary.destination} · {money(order.summary.total)}</p>
         <p className="muted order-id">{order.order_id} · {order.status}</p>
       </section>}
-      <details className="panel panel-body profile">
+      <details className="panel accordion profile">
         <summary>Delivery profile</summary>
-        <ProfileForm client={client} profile={profile} disabled={sending || savingBudget} onSave={saved => {
-          cartGeneration.current++
-          onProfile(saved); setReview(null)
-        }} />
+        <div className="accordion-body">
+          <ProfileForm client={client} profile={profile} disabled={sending || savingBudget} onSave={saved => {
+            cartGeneration.current++
+            onProfile(saved); setReview(null)
+          }} />
+        </div>
       </details>
     </aside>
   </main>
@@ -340,29 +425,40 @@ function BudgetApproval({ settings, budget, disabled, onSave }: {
     }
   }
 
-  return <details className="tool-trace">
-    <summary>Budget for this order</summary>
-    <p>Saved budget {money(budget)}.
-      {settings.approved_budget !== null && ` Approved up to ${money(settings.approved_budget)} for this order.`}
-      {settings.order_limit !== null && ` Order limit ${money(settings.order_limit)}.`}
-    </p>
-    <form onSubmit={save}>
-      <label htmlFor="approved-budget">Higher budget in rupees</label>
-      <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
-        max={Number.MAX_SAFE_INTEGER} step={1} key={`budget-${settings.approved_budget}`}
-        defaultValue={settings.approved_budget ?? ''} disabled={disabled} />
-      <label htmlFor="order-limit">Order limit in rupees</label>
-      <input id="order-limit" name="order_limit" type="number" min={0}
-        max={Number.MAX_SAFE_INTEGER} step={1} key={`limit-${settings.order_limit}`}
-        defaultValue={settings.order_limit ?? ''} disabled={disabled} />
-      <button type="submit" className="secondary" disabled={disabled}>Apply budget</button>
-      {error && <p className="error" role="alert">{error}</p>}
-    </form>
-  </details>
+  return (
+    <details className="accordion">
+      <summary>Budget for this order</summary>
+      <div className="accordion-body">
+        <p className="budget-summary">
+          Saved budget {money(budget)}.
+          {settings.approved_budget !== null && ` Approved up to ${money(settings.approved_budget)} for this order.`}
+          {settings.order_limit !== null && ` Order limit ${money(settings.order_limit)}.`}
+        </p>
+        <form className="form" onSubmit={save}>
+          <div className="form-row">
+            <label htmlFor="approved-budget">
+              Higher budget (₹)
+              <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
+                max={Number.MAX_SAFE_INTEGER} step={1} key={`budget-${settings.approved_budget}`}
+                defaultValue={settings.approved_budget ?? ''} disabled={disabled} placeholder="Optional" />
+            </label>
+            <label htmlFor="order-limit">
+              Order limit (₹)
+              <input id="order-limit" name="order_limit" type="number" min={0}
+                max={Number.MAX_SAFE_INTEGER} step={1} key={`limit-${settings.order_limit}`}
+                defaultValue={settings.order_limit ?? ''} disabled={disabled} placeholder="Optional" />
+            </label>
+          </div>
+          <button type="submit" className="secondary" disabled={disabled}>Apply budget</button>
+          {error && <p className="error" role="alert">{error}</p>}
+        </form>
+      </div>
+    </details>
+  )
 }
 
 const root = createRoot(document.getElementById('root')!)
-root.render(<><Header /><main className="account-page">Opening Twiggy Genie…</main></>)
+root.render(<><Header /><main className="account-page"><p className="muted">Opening Twiggy Genie…</p></main></>)
 fetch('/api/auth/config').then(async response => {
   if (!response.ok) throw new Error('Web sign-in is unavailable.')
   const config = await response.json()
@@ -370,7 +466,7 @@ fetch('/api/auth/config').then(async response => {
     auth: { flowType: 'pkce' },
   })} />)
 }).catch(error => {
-  root.render(<><Header /><main className="account-page"><p className="error" role="alert">
+  root.render(<><Header /><main className="account-page"><p className="notice-banner error" role="alert">
     {errorMessage(error)}
   </p></main></>)
 })

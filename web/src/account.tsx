@@ -10,9 +10,17 @@ const diets: Record<Profile['diet'], string> = {
 
 export function SignIn({ client }: { client: SupabaseClient }) {
   const [mode, setMode] = useState<'in' | 'up'>('in')
+  const [showPassword, setShowPassword] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
+
+  function switchMode(next: 'in' | 'up') {
+    if (busy || next === mode) return
+    setMode(next)
+    setError('')
+    setStatus('')
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -42,25 +50,92 @@ export function SignIn({ client }: { client: SupabaseClient }) {
     }
   }
 
-  return <main className="account-page">
-    <section className="panel account-card">
-      <h1>{mode === 'in' ? 'Sign in' : 'Create your account'}</h1>
-      <p className="muted">Open your cart and saved delivery profile.</p>
-      <form className="form" onSubmit={submit}>
-        <label>Email <input name="email" type="email" autoComplete="email" required /></label>
-        <label>Password <input name="password" type="password" required
-          autoComplete={mode === 'in' ? 'current-password' : 'new-password'} /></label>
-        {error && <p role="alert" className="error">{error}</p>}
-        {status && <p role="status">{status}</p>}
-        <button type="submit" className="primary" disabled={busy}>
-          {busy ? 'Please wait…' : mode === 'in' ? 'Sign in' : 'Sign up'}
-        </button>
-      </form>
-      <button type="button" className="text-button" disabled={busy} onClick={() => {
-        setMode(mode === 'in' ? 'up' : 'in'); setError(''); setStatus('')
-      }}>{mode === 'in' ? 'Create an account' : 'Back to sign in'}</button>
-    </section>
-  </main>
+  return (
+    <main className="account-page">
+      <div className="auth-shell">
+        <aside className="auth-aside">
+          <div>
+            <span className="auth-eyebrow">OrderProof MCP</span>
+            <h2>Order food with built-in guardrails.</h2>
+            <p>
+              Chat with Genie to discover dishes, build your cart, and review every order against your saved preferences.
+            </p>
+          </div>
+          <ul className="auth-points">
+            <li>Diet and catalog allergen checks on every cart update</li>
+            <li>Per-order spending limits and explicit approval</li>
+            <li>Live cart sync across web chat and MCP Inspector</li>
+          </ul>
+        </aside>
+
+        <section className="auth-card" aria-labelledby="auth-heading">
+          <div className="auth-tabs" role="tablist" aria-label="Account mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'in'}
+              className={`auth-tab${mode === 'in' ? ' active' : ''}`}
+              disabled={busy}
+              onClick={() => switchMode('in')}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'up'}
+              className={`auth-tab${mode === 'up' ? ' active' : ''}`}
+              disabled={busy}
+              onClick={() => switchMode('up')}
+            >
+              Create account
+            </button>
+          </div>
+
+          <div className="auth-header">
+            <h1 id="auth-heading">{mode === 'in' ? 'Welcome back' : 'Create your account'}</h1>
+            <p className="muted">
+              {mode === 'in'
+                ? 'Sign in to open your cart and saved delivery profile.'
+                : 'Set up your account to start ordering with Genie.'}
+            </p>
+          </div>
+
+          <form className="form" onSubmit={submit}>
+            <label>
+              Email
+              <input name="email" type="email" autoComplete="email" placeholder="you@example.com" required />
+            </label>
+            <label>
+              Password
+              <div className="password-field">
+                <input
+                  name="password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete={mode === 'in' ? 'current-password' : 'new-password'}
+                  placeholder="Enter your password"
+                />
+                <button
+                  type="button"
+                  className="password-toggle"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword(visible => !visible)}
+                >
+                  {showPassword ? 'Hide' : 'Show'}
+                </button>
+              </div>
+            </label>
+            {error && <p role="alert" className="notice-banner error">{error}</p>}
+            {status && <p role="status" className="notice-banner">{status}</p>}
+            <button type="submit" className="primary" disabled={busy}>
+              {busy ? 'Please wait…' : mode === 'in' ? 'Sign in' : 'Create account'}
+            </button>
+          </form>
+        </section>
+      </div>
+    </main>
+  )
 }
 
 export function ProfileForm({ client, profile, onSave, disabled = false }: {
@@ -103,33 +178,67 @@ export function ProfileForm({ client, profile, onSave, disabled = false }: {
     }
   }
 
-  return <form className="form" onSubmit={save}>
-    <fieldset disabled={busy || disabled} className="form">
-      <label>City <select value={city} onChange={event => setCity(event.target.value as Profile['city'])}>
-        {cities.map(city => <option key={city}>{city}</option>)}
-      </select></label>
-      <label>Delivery address <input name="address" value={address}
-        onChange={event => setAddress(event.target.value)} autoComplete="street-address" /></label>
-      <p className="hint">Leave the address blank to use the city's demo destination.</p>
-      <details>
-        <summary>Coordinates for a custom address</summary>
-        <div className="form-row" key={`${city}:${address.trim()}`}>
-          <label>Latitude <input name="lat" type="number" step="any" min="-90" max="90"
-            defaultValue={savedCoordinates?.lat} /></label>
-          <label>Longitude <input name="lng" type="number" step="any" min="-180" max="180"
-            defaultValue={savedCoordinates?.lng} /></label>
+  return (
+    <form className="form" onSubmit={save}>
+      <fieldset disabled={busy || disabled} className="form">
+        <label>
+          City
+          <select value={city} onChange={event => setCity(event.target.value as Profile['city'])}>
+            {cities.map(city => <option key={city}>{city}</option>)}
+          </select>
+        </label>
+        <label>
+          Delivery address
+          <input
+            name="address"
+            value={address}
+            placeholder="Optional street or landmark"
+            onChange={event => setAddress(event.target.value)}
+            autoComplete="street-address"
+          />
+        </label>
+        <p className="hint">Leave the address blank to use the city’s demo destination.</p>
+        <details>
+          <summary>Coordinates for a custom address</summary>
+          <div className="form-row" key={`${city}:${address.trim()}`}>
+            <label>
+              Latitude
+              <input name="lat" type="number" step="any" min="-90" max="90" defaultValue={savedCoordinates?.lat} />
+            </label>
+            <label>
+              Longitude
+              <input name="lng" type="number" step="any" min="-180" max="180" defaultValue={savedCoordinates?.lng} />
+            </label>
+          </div>
+        </details>
+        <div className="form-row">
+          <label>
+            Diet
+            <select name="diet" defaultValue={profile?.diet ?? 'veg'}>
+              {Object.entries(diets).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          <label>
+            Default budget (₹)
+            <input
+              name="budget"
+              type="number"
+              min="0"
+              max={Number.MAX_SAFE_INTEGER}
+              step="1"
+              required
+              defaultValue={profile?.budget ?? 250}
+            />
+          </label>
         </div>
-      </details>
-      <label>Diet <select name="diet" defaultValue={profile?.diet ?? 'veg'}>
-        {Object.entries(diets).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select></label>
-      <label>Allergens <input name="allergens" placeholder="e.g. peanut, dairy"
-        defaultValue={profile?.allergens.join(', ')} /></label>
-      <label>Default budget (₹) <input name="budget" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" required
-        defaultValue={profile?.budget ?? 250} /></label>
-      <button type="submit" className="primary">{busy ? 'Saving…' : 'Save profile'}</button>
-    </fieldset>
-    {error && <p role="alert" className="error">{error}</p>}
-    {status && <p role="status">{status}</p>}
-  </form>
+        <label>
+          Allergens
+          <input name="allergens" placeholder="e.g. peanut, dairy" defaultValue={profile?.allergens.join(', ')} />
+        </label>
+        <button type="submit" className="primary">{busy ? 'Saving…' : 'Save profile'}</button>
+      </fieldset>
+      {error && <p role="alert" className="error">{error}</p>}
+      {status && <p role="status" className="status-text">{status}</p>}
+    </form>
+  )
 }
