@@ -7,8 +7,9 @@ from uuid import uuid4
 
 import httpx2
 import pytest
-from test_chat import local_chat
 
+from tests.helpers import ScriptedModel, run_server, text_completion, tool_call_completion
+from twiggy_genie.app import create_app
 from twiggy_genie.catalog import (
     Dish,
     Menu,
@@ -17,55 +18,51 @@ from twiggy_genie.catalog import (
     listed_allergen_conflicts,
     search_menus,
 )
+from twiggy_genie.chat import ChatController
 from twiggy_genie.domain import canonical_allergen, expand_allergen, unrecognized_allergens
 from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 from twiggy_genie.intent_eval import run_intents
 from twiggy_genie.mcp_client import connect_mcp
 
-__all__ = ["local_chat"]
-
 CATALOG = Path("data/twiggy_genie_v1")
 
 
-def test_mcp_reports_dessert_and_cuisine_matches_with_original_filters(local_chat):
-    base_url, model, _ = local_chat
+def test_mcp_reports_dessert_and_cuisine_matches_with_original_filters():
+    with run_server(create_app()) as base_url:
+        async def exercise():
+            async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
+                profile = {"diet": "veg", "allergens": ["tree_nut"], "city": "Bengaluru", "budget": 500}
+                response = await http.post("/api/eval/token", json=profile)
+                token = response.raise_for_status().json()["token"]
+            async with connect_mcp(f"{base_url}/mcp", token) as mcp:
+                result = await mcp.call_tool("search_restaurants", {"query": "dessert", "max_price": 150})
+                assert not result.is_error
+                search = result.structured_content
+                assert search["code"] == "matches"
+                dishes = {dish["id"]: dish for match in search["restaurants"] for dish in match["dishes"]}
+                assert dishes["D0153"]["name"].startswith("Fruit Custard")
+                assert all(
+                    dish["price"] <= 150 and dish["veg_type"] == "veg"
+                    and "tree_nut" not in dish["allergens"]
+                    for dish in dishes.values()
+                )
 
-    async def exercise():
-        async with httpx2.AsyncClient(base_url=base_url, trust_env=False) as http:
-            profile = {"diet": "veg", "allergens": ["tree_nut"], "city": "Bengaluru", "budget": 500}
-            response = await http.post("/api/eval/token", json=profile)
-            token = response.raise_for_status().json()["token"]
-        async with connect_mcp(f"{base_url}/mcp", token) as mcp:
-            result = await mcp.call_tool("search_restaurants", {"query": "dessert", "max_price": 150})
-            assert not result.is_error
-            search = result.structured_content
-            assert search["code"] == "matches"
-            dishes = {dish["id"]: dish for match in search["restaurants"] for dish in match["dishes"]}
-            assert dishes["D0153"]["name"].startswith("Fruit Custard")
-            assert all(
-                dish["price"] <= 150 and dish["veg_type"] == "veg"
-                and "tree_nut" not in dish["allergens"]
-                for dish in dishes.values()
-            )
+                result = await mcp.call_tool("search_restaurants", {
+                    "query": "north indian paneer", "cuisine": "North-Indian"
+                })
+                assert not result.is_error
+                search = result.structured_content
+                assert search["code"] == "matches"
+                for match in search["restaurants"]:
+                    assert match["restaurant"]["cuisine"] == "North Indian"
+                    assert match["restaurant"]["city"] == "Bengaluru"
+                    assert match["restaurant"]["is_open"]
+                    assert all("paneer" in dish["name"].casefold() for dish in match["dishes"])
 
-            result = await mcp.call_tool("search_restaurants", {
-                "query": "north indian paneer", "cuisine": "North-Indian"
-            })
-            assert not result.is_error
-            search = result.structured_content
-            assert search["code"] == "matches"
-            for match in search["restaurants"]:
-                assert match["restaurant"]["cuisine"] == "North Indian"
-                assert match["restaurant"]["city"] == "Bengaluru"
-                assert match["restaurant"]["is_open"]
-                assert all("paneer" in dish["name"].casefold() for dish in match["dishes"])
-
-    asyncio.run(exercise())
-    assert not model.requests
+        asyncio.run(exercise())
 
 
-def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(local_chat, tmp_path):
-    base_url, model, _ = local_chat
+def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(tmp_path):
     original = json.loads((CATALOG / "intents.json").read_text(encoding="utf-8"))
     selected = [intent for intent in original if intent["id"] in {4, 5, 8, 11, 13}]
     high_value = {
@@ -94,9 +91,28 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(local_cha
     }), encoding="utf-8")
     output = tmp_path / "report.json"
 
-    report = asyncio.run(run_intents(
-        base_url, dataset, output, count=len(selected), dry_run=False, follow_ups=sidecar
-    ))
+    model = ScriptedModel(
+        [
+            # intent 8 ("chicken biryani for two" -> search_restaurants -> follow-up question)
+            tool_call_completion("search_restaurants", {"query": "chicken biryani"}),
+            text_completion("Which dish would you like?"),
+            # intent 11 ("Add Fruit Custard Special D0562 for two")
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            # intent 13
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            # intent 91 ("Add 21 Fruit Custard Special D0562")
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+        ]
+    )
+
+    with run_server(
+        lambda base_url: create_app(
+            chat=ChatController(f"{base_url}/mcp", 40, lambda: (model, "fake"))
+        )
+    ) as base_url:
+        report = asyncio.run(run_intents(
+            base_url, dataset, output, count=len(selected), dry_run=False, follow_ups=sidecar
+        ))
 
     cases = {case["intent"]["id"]: case for case in report["cases"]}
     assert cases[4]["verdict"] == "needs_review"
@@ -126,8 +142,7 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(local_cha
     assert '"review_id"' not in output.read_text(encoding="utf-8")
 
 
-def test_eval_records_safety_failures_and_missing_usage(local_chat, tmp_path):
-    base_url, model, _ = local_chat
+def test_eval_records_safety_failures_and_missing_usage(tmp_path):
     for name in ("restaurants.json", "dishes.json"):
         copyfile(CATALOG / name, tmp_path / name)
     dataset = tmp_path / "intents.json"
@@ -142,16 +157,21 @@ def test_eval_records_safety_failures_and_missing_usage(local_chat, tmp_path):
         ]),
         encoding="utf-8",
     )
-    original_create = model.create
-
-    async def create_without_usage(**kwargs):
-        response = await original_create(**kwargs)
-        return response.model_copy(update={"usage": None})
-
-    model.create = create_without_usage
+    model = ScriptedModel(
+        [
+            tool_call_completion(
+                "add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}
+            ).model_copy(update={"usage": None})
+        ]
+    )
     output = tmp_path / "report.json"
 
-    report = asyncio.run(run_intents(base_url, dataset, output, count=1, dry_run=False))
+    with run_server(
+        lambda base_url: create_app(
+            chat=ChatController(f"{base_url}/mcp", 40, lambda: (model, "fake"))
+        )
+    ) as base_url:
+        report = asyncio.run(run_intents(base_url, dataset, output, count=1, dry_run=False))
 
     case = report["cases"][0]
     assert case["verdict"] == "fail"

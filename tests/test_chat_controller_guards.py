@@ -1,0 +1,284 @@
+import json
+
+from fastapi.testclient import TestClient
+
+from tests.helpers import (
+    ScriptedModel,
+    calls_completion,
+    patch_in_memory_mcp,
+    text_completion,
+    tool_call_completion,
+)
+from twiggy_genie.app import create_app
+from twiggy_genie.chat import ChatController
+from twiggy_genie.experiment import PROFILE
+
+
+def _run_controller_turn(
+    monkeypatch,
+    responses,
+    message: str,
+    *,
+    request_limit: int = 10,
+    profile: dict | None = None,
+):
+    model = ScriptedModel(responses)
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", request_limit, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=profile or PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        turn = http.post("/api/chat", json={"message": message}).raise_for_status().json()
+        return turn, model
+
+
+def test_invalid_tool_error_categories(monkeypatch):
+    multiple, multiple_model = _run_controller_turn(
+        monkeypatch,
+        [
+            calls_completion(
+                [
+                    {"id": "call_1", "type": "function", "function": {"name": "preview_order", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "preview_order", "arguments": "{}"}},
+                ]
+            ),
+            calls_completion(
+                [
+                    {"id": "call_3", "type": "function", "function": {"name": "preview_order", "arguments": "{}"}},
+                    {"id": "call_4", "type": "function", "function": {"name": "preview_order", "arguments": "{}"}},
+                ]
+            ),
+        ],
+        "View the preview",
+    )
+    assert multiple["error"] == "model_multiple_tool_calls"
+    assert len(multiple_model.requests) == 2
+    assert multiple_model.kwargs[0]["parallel_tool_calls"] is False
+
+    unexpected_type, _ = _run_controller_turn(
+        monkeypatch,
+        [
+            calls_completion(
+                [{"id": "call_1", "type": "custom", "custom": {"name": "preview_order", "input": "{}"}}]
+            )
+        ],
+        "View the preview",
+    )
+    assert unexpected_type["error"] == "model_unexpected_tool_type"
+
+    unknown_tool, _ = _run_controller_turn(
+        monkeypatch,
+        [tool_call_completion("hallucinated_tool", {})],
+        "View the preview",
+    )
+    assert unknown_tool["error"] == "model_unknown_tool"
+
+    duplicate, _ = _run_controller_turn(
+        monkeypatch,
+        [
+            tool_call_completion("get_menu", {"restaurant_id": "R023"}, call_id="call_1"),
+            tool_call_completion("get_menu", {"restaurant_id": "R023"}, call_id="call_2"),
+        ],
+        "Show the menu for R023",
+    )
+    assert duplicate["error"] == "model_duplicate_tool_call"
+
+
+def test_bounded_tool_arg_repair_succeeds_once(monkeypatch):
+    turn, model = _run_controller_turn(
+        monkeypatch,
+        [
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "BAD", "dish_id": "D0562"},
+                call_id="call_bad",
+            ),
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1},
+                call_id="call_ok",
+            ),
+        ],
+        "Add Fruit Custard Special D0562",
+    )
+    assert turn["error"] is None
+    assert turn["review"] is not None
+    assert turn["cart"]["items"][0]["dish_id"] == "D0562"
+    assert len(model.requests) == 2
+    assert turn["usage"]["requests"] == 2
+    repair_feedback = json.loads(model.requests[1][-1]["content"])
+    assert repair_feedback["code"] == "invalid_arguments"
+    assert repair_feedback["tool"] == "add_to_cart"
+
+
+def test_bounded_tool_arg_repair_stops_after_one_retry_and_respects_budget(monkeypatch):
+    exhausted, exhausted_model = _run_controller_turn(
+        monkeypatch,
+        [
+            tool_call_completion("add_to_cart", "{not-json", call_id="call_bad_1"),
+            tool_call_completion("add_to_cart", "{still-bad", call_id="call_bad_2"),
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1},
+                call_id="call_never",
+            ),
+        ],
+        "Add Fruit Custard Special D0562",
+    )
+    assert exhausted["error"] == "model_invalid_tool_args"
+    assert len(exhausted_model.requests) == 2
+    assert exhausted["usage"]["requests"] == 2
+
+    budget_capped, capped_model = _run_controller_turn(
+        monkeypatch,
+        [tool_call_completion("add_to_cart", "{not-json", call_id="call_bad")],
+        "Add Fruit Custard Special D0562",
+        request_limit=1,
+    )
+    assert budget_capped["error"] == "model_invalid_tool_args"
+    assert len(capped_model.requests) == 1
+    assert budget_capped["usage"]["requests"] == 1
+
+
+def test_exact_dish_id_resolves_deterministically_when_model_guesses_wrong_restaurant(monkeypatch):
+    turn, model = _run_controller_turn(
+        monkeypatch,
+        [
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "R999", "dish_id": "D0562", "quantity": 1},
+            )
+        ],
+        "Add d0562",
+    )
+    assert turn["error"] is None
+    assert turn["review"] is not None
+    assert [item["dish_id"] for item in turn["cart"]["items"]] == ["D0562"]
+    assert turn["cart"]["restaurant_id"] == "R023"
+    assert any(
+        tool["name"] == "search_restaurants" and tool["outcome"] == "ok" for tool in turn["tools"]
+    )
+    system_text = " ".join(m["content"] for m in model.requests[0] if m["role"] == "system")
+    assert "D0562 belongs to restaurant R023" in system_text
+    assert "Fruit Custard Special" not in system_text
+
+
+def test_multiple_tool_calls_recovers_once_and_disables_parallel(monkeypatch):
+    turn, model = _run_controller_turn(
+        monkeypatch,
+        [
+            calls_completion(
+                [
+                    {
+                        "id": "call_a",
+                        "type": "function",
+                        "function": {
+                            "name": "search_restaurants",
+                            "arguments": json.dumps({"diet": "jain", "query": "gluten free"}),
+                        },
+                    },
+                    {
+                        "id": "call_b",
+                        "type": "function",
+                        "function": {
+                            "name": "search_restaurants",
+                            "arguments": json.dumps({"diet": "jain"}),
+                        },
+                    },
+                ]
+            ),
+            tool_call_completion("search_restaurants", {"diet": "jain"}, call_id="call_c"),
+            text_completion("Here are Jain options I found.", include_usage=False),
+        ],
+        "jain food, gluten free",
+    )
+    assert turn["error"] is None
+    assert turn["reply"] == "Here are Jain options I found."
+    assert len(model.requests) == 3
+    assert all(call_kwargs["parallel_tool_calls"] is False for call_kwargs in model.kwargs)
+    tool_feedback = [m for m in model.requests[1] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_feedback] == ["call_a", "call_b"]
+    assert json.loads(tool_feedback[0]["content"])["code"] == "multiple_tool_calls"
+
+
+def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(monkeypatch):
+    model = ScriptedModel(
+        [
+            # "Pick a meal for me" — model tries to add_to_cart without explicit user intent
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            # "Add Fruit Custard Special D0562 for two under ₹150"
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            # "Add Fruit Custard Special D0562 for two under ₹230"
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 40, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json={**PROFILE, "budget": 350}).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+
+        def chat(message: str):
+            return http.post("/api/chat", json={"message": message}).raise_for_status().json()
+
+        ambiguous = chat("something nice")
+        assert ambiguous["cart"]["revision"] == 0
+        assert ambiguous["review"] is None and "?" in ambiguous["reply"]
+
+        model_guessed = chat("Pick a meal for me")
+        assert model_guessed["usage"]["requests"] == 1
+        assert model_guessed["cart"]["revision"] == 0 and model_guessed["review"] is None
+        assert not any(tool["name"] == "add_to_cart" for tool in model_guessed["tools"])
+
+        over_limit = chat("Add Fruit Custard Special D0562 for two under ₹150")
+        assert over_limit["error"] == "order_limit_exceeded"
+        assert over_limit["cart"]["revision"] == 0
+
+        allowed = chat("Add Fruit Custard Special D0562 for two under ₹230")
+        assert allowed["review"]["summary"]["total"] == 200
+        assert allowed["cart"]["items"][0]["quantity"] == 2
+
+        http.patch("/api/cart/items", json={"dish_id": "D0562", "quantity": 3}).raise_for_status()
+        result = chat("review cart")
+        assert result["review"] is None
+        assert http.get("/api/orders").raise_for_status().json() == []
+
+
+def test_browsing_and_unavailable_dishes_do_not_change_the_cart(monkeypatch):
+    model = ScriptedModel(
+        [
+            tool_call_completion("search_restaurants", {"query": "chicken biryani"}),
+            text_completion("Which dish would you like?"),
+            tool_call_completion("search_restaurants", {"query": "paneer biryani"}),
+            text_completion("Which dish would you like?"),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 40, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        for message in ("Suggest chicken biryani for two", "order 10 paneer biryanis for the office"):
+            turn = http.post("/api/chat", json={"message": message}).raise_for_status().json()
+            assert turn["cart"]["revision"] == 0 and turn["review"] is None
+            assert not any(tool["name"] == "add_to_cart" for tool in turn["tools"])
+
+
+def test_chat_spending_limit_syncs_with_commerce_order_limit(monkeypatch):
+    monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
+    monkeypatch.setenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")
+    app = create_app()
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        http.post("/api/chat", json={"message": "Find dessert under 150"}).raise_for_status()
+        status = http.get("/api/cart/status").raise_for_status().json()
+        refused = http.post("/api/cart/items", json={"dish_id": "D0562", "quantity": 2})
+
+        assert status["checkout"]["order_limit"] == 150
+        assert refused.status_code == 422
+        assert refused.json()["detail"]["code"] == "order_limit_exceeded"

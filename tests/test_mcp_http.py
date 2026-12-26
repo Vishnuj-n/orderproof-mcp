@@ -1,7 +1,5 @@
 import asyncio
-import socket
 import threading
-import time
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -13,10 +11,11 @@ from uuid import uuid4
 import httpx
 import httpx2
 import pytest
-import uvicorn
 from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+
+from tests.helpers import run_server
 
 PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Pune", "budget": 500}
 AZURE_DNS_SUFFIX = "example.centralindia.azurecontainerapps.io"
@@ -51,23 +50,8 @@ def base_url(order_clock: list[datetime], checkout_clock: list[datetime]) -> Ite
             delivery_clock=lambda: order_clock[0].timestamp(),
         )
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", ws="none"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        try:
-            deadline = time.monotonic() + 5
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert server.started, "Local FastAPI server did not start"
-            yield f"http://127.0.0.1:{port}"
-        finally:
-            server.should_exit = True
-            thread.join(timeout=5)
-            assert not thread.is_alive(), "Local FastAPI server did not stop"
+    with run_server(app) as server_url:
+        yield server_url
 
 
 def issue_token(client: httpx.Client, **profile_changes: object) -> str:
