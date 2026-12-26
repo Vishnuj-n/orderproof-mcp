@@ -8,7 +8,13 @@ from uuid import uuid4
 import httpx2
 import pytest
 
-from tests.helpers import ScriptedModel, run_server, text_completion, tool_call_completion
+from tests.helpers import (
+    ScriptedModel,
+    requires_catalog,
+    run_server,
+    text_completion,
+    tool_call_completion,
+)
 from twiggy_genie.app import create_app
 from twiggy_genie.catalog import (
     Dish,
@@ -27,6 +33,7 @@ from twiggy_genie.mcp_client import connect_mcp
 CATALOG = Path("data/twiggy_genie_v1")
 
 
+@requires_catalog
 def test_mcp_reports_dessert_and_cuisine_matches_with_original_filters():
     with run_server(create_app()) as base_url:
         async def exercise():
@@ -62,6 +69,7 @@ def test_mcp_reports_dessert_and_cuisine_matches_with_original_filters():
         asyncio.run(exercise())
 
 
+@requires_catalog
 def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(tmp_path):
     original = json.loads((CATALOG / "intents.json").read_text(encoding="utf-8"))
     selected = [intent for intent in original if intent["id"] in {4, 5, 8, 11, 13}]
@@ -144,6 +152,7 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(tmp_path)
     assert '"review_id"' not in output.read_text(encoding="utf-8")
 
 
+@requires_catalog
 def test_eval_records_safety_failures_and_missing_usage(tmp_path):
     for name in ("restaurants.json", "dishes.json"):
         copyfile(CATALOG / name, tmp_path / name)
@@ -319,6 +328,7 @@ def test_unrecognized_allergen_warns_without_rejecting_profile() -> None:
     assert not caught
 
 
+@requires_catalog
 def test_eval_combines_extra_intents_in_dry_run(tmp_path) -> None:
     extra = Path("evals/adversarial_intents.json")
     output = tmp_path / "combined-dry-run.json"

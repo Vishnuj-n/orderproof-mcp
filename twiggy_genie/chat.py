@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from secrets import token_urlsafe
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
+import httpx
 from mcp import ClientSession
 from mcp.types import TextContent
 from openai.types.chat import ChatCompletionMessageParam
@@ -56,6 +60,18 @@ from twiggy_genie.chat_model import (
     MenuQuery,
     ModelRunner,
     ModelUsage,
+)
+from twiggy_genie.clef import (
+    AMBIGUOUS_TURN_REPLY,
+    SAFE_REFUSAL_REPLY,
+    UNVERIFIED_REPLY_FALLBACK,
+    UNVERIFIED_WRITE_REPLY,
+    ClefClient,
+    ClefContractError,
+    ClefEvaluator,
+    classify_turn,
+    verify_reply,
+    verify_write_action,
 )
 from twiggy_genie.commerce import (
     AdditionalApprovalRequired,
@@ -174,14 +190,20 @@ class ChatController:
         request_limit: int | None = None,
         model_factory=None,
         on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
+        clef_client: ClefEvaluator | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
         self._model = ModelRunner(request_limit, model_factory or create_model_client)
+        self._clef: ClefEvaluator | None = (
+            clef_client if clef_client is not None else ClefClient.from_environment()
+        )
         self._conversations: dict[UUID, Conversation] = {}
 
     async def close(self) -> None:
         await self._model.close()
+        if self._clef is not None:
+            await self._clef.close()
 
     async def turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest,
@@ -224,15 +246,7 @@ class ChatController:
                 await self._preview(session, turn, state, observer=observer)
             else:
                 state.pending = None
-                previous_cap = state.cap
                 constraints = TurnConstraints.from_message(request.message, state.cap)
-                state.cap = constraints.cap
-                if (
-                    self._on_order_limit is not None
-                    and constraints.cap is not None
-                    and constraints.cap != previous_cap
-                ):
-                    await self._on_order_limit(customer, constraints.cap)
                 offered = state.choice
                 state.choice = None
                 if confirming_swap:
@@ -244,6 +258,7 @@ class ChatController:
                             session, turn, state, "update_cart", swap.edit, observer=observer
                         )
                 elif offered and dish_id in offered[1]:
+                    await self._persist_cap(customer, state, constraints.cap)
                     previous = offered[0]
                     constraints = TurnConstraints(
                         constraints.cap, constraints.eta or previous.eta,
@@ -261,17 +276,51 @@ class ChatController:
                 elif not turn.cart.items and is_empty_cart_quantity_edit(request.message):
                     turn.reply = EMPTY_CART_QUESTION
                 elif is_milder_swap_request(request.message):
+                    await self._persist_cap(customer, state, constraints.cap)
                     await self._suggest_milder(
                         session, turn, state, request.message, constraints, observer=observer
                     )
                 else:
-                    await self._interpret(
-                        session, turn, state, request.message, customer.profile.budget, constraints,
-                        observer=observer,
-                    )
+                    gate_handled = False
+                    if self._clef is not None:
+                        try:
+                            gate = await classify_turn(
+                                self._clef,
+                                message=request.message,
+                                cart_restaurant_id=turn.cart.restaurant_id,
+                                cart_item_count=len(turn.cart.items),
+                                has_pending_review=state.pending is not None,
+                            )
+                        except (ClefContractError, httpx.HTTPError, ValueError):
+                            logger.warning("Clef input gate unavailable", exc_info=True)
+                            turn.error = "clef_unavailable"
+                            turn.reply = AMBIGUOUS_TURN_REPLY
+                            gate_handled = True
+                        else:
+                            if gate.action == "refuse":
+                                turn.error = gate.reason
+                                turn.reply = SAFE_REFUSAL_REPLY
+                                gate_handled = True
+                            elif gate.action == "clarify":
+                                turn.reply = AMBIGUOUS_TURN_REPLY
+                                gate_handled = True
+                    if not gate_handled:
+                        await self._persist_cap(customer, state, constraints.cap)
+                        await self._interpret(
+                            session, turn, state, request.message, customer.profile.budget, constraints,
+                            observer=observer,
+                        )
             state.previous = {"role": "user", "content": request.message}
             state.reply = {"role": "assistant", "content": turn.reply}
             return turn
+
+    async def _persist_cap(
+        self, customer: EvaluationCustomer, state: Conversation, cap: int | None
+    ) -> None:
+        previous_cap = state.cap
+        state.cap = cap
+        if self._on_order_limit is not None and cap is not None and cap != previous_cap:
+            await self._on_order_limit(customer, cap)
 
     async def _approve(
         self,
@@ -415,18 +464,40 @@ class ChatController:
                     and len(turn.cart.items) == 1
                     and turn.cart.items[0].quantity != edit_quantity
                 ):
+                    edit = CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity)
+                    if not await self._verify_write(
+                        turn,
+                        state,
+                        message,
+                        "update_cart",
+                        edit.model_dump(exclude_none=True),
+                        constraints,
+                        search,
+                    ):
+                        return
                     await self._apply_edit(
                         session,
                         turn,
                         state,
                         "update_cart",
-                        CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity),
+                        edit,
                         observer=observer,
                     )
                     return
                 if search is not None and (constraints.quantity is not None or constraints.eta is not None):
                     self._offer(turn, state, constraints, search)
                     return
+                if step.content and self._clef is not None:
+                    try:
+                        verdict = await verify_reply(self._clef, message=message, reply=step.content)
+                    except (ClefContractError, httpx.HTTPError, ValueError):
+                        turn.error = "clef_unavailable"
+                        turn.reply = UNVERIFIED_REPLY_FALLBACK
+                        return
+                    if not verdict.allowed:
+                        turn.error = verdict.reason
+                        turn.reply = UNVERIFIED_REPLY_FALLBACK
+                        return
                 turn.reply = step.content
                 if turn.reply:
                     return
@@ -491,9 +562,20 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
+                if not await self._verify_write(
+                    turn,
+                    state,
+                    message,
+                    tool,
+                    args.model_dump(exclude_none=True),
+                    constraints,
+                    search,
+                ):
+                    return
                 await self._edit(
                     session, turn, state, message, tool, args, budget, constraints, search,
                     resolved_dishes=resolved_dishes, observer=observer,
+                    clef_verified=self._clef is not None,
                 )
             elif is_cart_preview_request(message):
                 await self._preview(session, turn, state, observer=observer)
@@ -567,14 +649,71 @@ class ChatController:
         chosen = min(
             candidates, key=lambda dish: (dish.spice_level if mild else 0, dish.price, -dish.rating)
         )
+        addition = CartAddition(dish_id=chosen.id, quantity=quantity)
+        if not await self._verify_write(
+            turn,
+            state,
+            message,
+            "add_to_cart",
+            addition.model_dump(exclude_none=True),
+            constraints,
+            search,
+        ):
+            return True
         await self._apply_edit(
             session,
             turn,
             state,
             "add_to_cart",
-            CartAddition(dish_id=chosen.id, quantity=quantity),
+            addition,
             observer=observer,
         )
+        return True
+
+    async def _verify_write(
+        self,
+        turn: ChatTurn,
+        state: Conversation,
+        message: str,
+        tool: str,
+        args: dict[str, Any],
+        constraints: TurnConstraints,
+        search: SearchResults | None,
+    ) -> bool:
+        """Gate cart mutations through Clef Seam 3 when enabled."""
+        if self._clef is None:
+            return True
+        prev_user = state.previous.get("content") if isinstance(state.previous, dict) else None
+        prev_reply = state.reply.get("content") if isinstance(state.reply, dict) else None
+        try:
+            verdict = await verify_write_action(
+                self._clef,
+                message=message,
+                tool=tool,
+                args=args,
+                cart_item_count=len(turn.cart.items),
+                previous_user_message=prev_user if isinstance(prev_user, str) else None,
+                previous_assistant_reply=prev_reply if isinstance(prev_reply, str) else None,
+                constraints={
+                    "quantity": constraints.quantity,
+                    "cap": constraints.cap,
+                    "eta": constraints.eta,
+                },
+            )
+        except (ClefContractError, httpx.HTTPError, ValueError):
+            turn.error = "clef_unavailable"
+            if search is not None:
+                self._offer(turn, state, constraints, search)
+            else:
+                turn.reply = UNVERIFIED_WRITE_REPLY
+            return False
+        if not verdict.allowed:
+            turn.error = verdict.reason
+            if search is not None:
+                self._offer(turn, state, constraints, search)
+            else:
+                turn.reply = UNVERIFIED_WRITE_REPLY
+            return False
         return True
 
     @staticmethod
@@ -701,6 +840,7 @@ class ChatController:
         *,
         resolved_dishes: dict[str, str] | None = None,
         observer: ChatObserver | None = None,
+        clef_verified: bool = False,
     ) -> None:
         if isinstance(args, CartEdit):
             if not turn.cart.items:
@@ -732,7 +872,7 @@ class ChatController:
                 ):
                     self._offer_swap(turn, state, line, selected, quantity)
                 return
-            if line is None or not is_valid_cart_edit_request(message):
+            if line is None or (not clef_verified and not is_valid_cart_edit_request(message)):
                 turn.reply = "Which cart item and quantity would you like to change?"
                 return
             if len(turn.cart.items) > 1 and (
@@ -748,10 +888,12 @@ class ChatController:
             if self._over_cap(turn, constraints, line.unit_price * (args.quantity - line.quantity)):
                 return
         if isinstance(args, ChatAddition):
-            if (
-                not is_add_request(message) and not requested_servings_dish(message)
-                and message.upper().rstrip(".") != args.dish_id
-            ) or is_swap_request(message):
+            if not clef_verified and (
+                (
+                    not is_add_request(message) and not requested_servings_dish(message)
+                    and message.upper().rstrip(".") != args.dish_id
+                ) or is_swap_request(message)
+            ):
                 turn.reply = "What would you like to know about the menu?"
                 return
             identifiers = extract_dish_ids(message)

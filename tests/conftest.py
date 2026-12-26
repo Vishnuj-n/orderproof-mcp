@@ -33,6 +33,8 @@ def _wrap_init_trust_env(cls: type[Any]) -> Any:
 def local_http_defaults() -> Iterator[None]:
     """Bypass environment proxies for loopback and default httpx clients to trust_env=False."""
     with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("CLOUDFLARE_ACCOUNT_ID", "")
+        mp.setenv("CLOUDFLARE_API_TOKEN", "")
         for env_key in ("NO_PROXY", "no_proxy"):
             mp.setenv(env_key, _with_loopback_no_proxy(environ.get(env_key)))
         for client_cls in (httpx.Client, httpx.AsyncClient, httpx2.AsyncClient):

@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from tests.helpers import run_server
+from tests.helpers import HAS_LOCAL_CATALOG, requires_catalog, run_server
 
 PROFILE = {"diet": "veg", "allergens": ["peanut"], "city": "Pune", "budget": 500}
 AZURE_DNS_SUFFIX = "example.centralindia.azurecontainerapps.io"
@@ -37,6 +37,8 @@ def checkout_clock() -> list[datetime]:
 
 @pytest.fixture(scope="module")
 def base_url(order_clock: list[datetime], checkout_clock: list[datetime]) -> Iterator[str]:
+    if not HAS_LOCAL_CATALOG:
+        pytest.skip("Local organizer catalog (data/twiggy_genie_v1) is not present")
     from twiggy_genie.app import create_app
 
     with pytest.MonkeyPatch.context() as config:
@@ -194,6 +196,7 @@ def test_budget_approval_applies_to_one_order_and_preserves_order_limit(base_url
         assert stale_edit.json()["detail"]["code"] == "cart_changed"
 
 
+@requires_catalog
 def test_cart_and_single_use_approval_survive_restart(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi.testclient import TestClient
 

@@ -6,7 +6,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.helpers import requires_catalog
 from twiggy_genie.app import create_app
+
+pytestmark = requires_catalog
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["in-memory", "postgresql"])
