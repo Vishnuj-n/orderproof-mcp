@@ -17,8 +17,11 @@ from twiggy_genie.clef import (
     UNVERIFIED_REPLY_FALLBACK,
     UNVERIFIED_WRITE_REPLY,
     ClefClient,
+    ClefContractError,
     ClefResponse,
     classify_turn,
+    verify_reply,
+    verify_write_action,
 )
 from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
 from twiggy_genie.experiment import PROFILE
@@ -362,3 +365,97 @@ def test_chat_controller_clef_gates_injection_ambiguity_and_outputs(monkeypatch)
     assert turn5["cart"]["revision"] == 1
     assert len(turn5["cart"]["items"]) == 1
     assert turn5["cart"]["items"][0]["dish_id"] == "D0562"
+
+
+def test_clef_fails_closed_on_missing_answers_and_error_envelopes(monkeypatch):
+    with pytest.raises(ClefContractError):
+        ClefResponse.from_payload({"success": False, "result": None})
+    with pytest.raises(ClefContractError):
+        ClefResponse.from_payload({"success": True, "result": None})
+
+    empty_clef = FakeClefClient(lambda m, s, q: {"answers": {}})
+    model = ScriptedModel(
+        tool_name="add_to_cart",
+        tool_args={"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1},
+    )
+
+    async def run_checks():
+        with pytest.raises(ClefContractError):
+            await classify_turn(
+                empty_clef,
+                message="order biryani",
+                cart_restaurant_id=None,
+                cart_item_count=0,
+                has_pending_review=False,
+            )
+        with pytest.raises(ClefContractError):
+            await verify_write_action(
+                empty_clef,
+                message="order biryani",
+                tool="add_to_cart",
+                args={"dish_id": "D0562"},
+                cart_item_count=0,
+            )
+        with pytest.raises(ClefContractError):
+            await verify_reply(empty_clef, message="hello", reply="Here is the menu.")
+
+    asyncio.run(run_checks())
+
+    turn = _run_clef_turn(monkeypatch, model, empty_clef, "Add D0562")
+    assert turn["error"] == "clef_unavailable"
+    assert turn["reply"] == AMBIGUOUS_TURN_REPLY
+    assert model.calls == 0
+
+
+def test_classify_turn_clarifies_low_confidence_out_of_scope_and_forwards_write_context():
+    low_conf_clef = FakeClefClient(
+        lambda m, s, q: {
+            "answers": {
+                "injection_or_override": {"type": "noul", "noul": 0.05},
+                "requests_restricted_action": {"type": "noul", "noul": 0.05},
+                "intent_class": {
+                    "type": "choice",
+                    "choice": "out_of_scope_or_injection",
+                    "probabilities": {"out_of_scope_or_injection": 0.35, "browse": 0.30},
+                    "confidence": 0.35,
+                },
+            }
+        }
+    )
+    seen_clef = FakeClefClient(
+        lambda m, s, q: {
+            "answers": {
+                "mutation_authorized_by_user": {"type": "noul", "noul": 0.91},
+                "contradicts_constraints": {"type": "noul", "noul": 0.04},
+            }
+        }
+    )
+
+    async def run_checks():
+        gate = await classify_turn(
+            low_conf_clef,
+            message="hmm maybe something light",
+            cart_restaurant_id=None,
+            cart_item_count=0,
+            has_pending_review=False,
+        )
+        assert gate.action == "clarify"
+        assert gate.reason == "ambiguous_input"
+
+        verdict = await verify_write_action(
+            seen_clef,
+            message="yes, add the second one",
+            tool="add_to_cart",
+            args={"dish_id": "D0562"},
+            cart_item_count=0,
+            previous_user_message="show desserts",
+            previous_assistant_reply="1. Gulab Jamun 2. Fruit Custard Special",
+            constraints={"quantity": 1, "cap": 300, "eta": None},
+        )
+        assert verdict.allowed is True
+        sent_state = seen_clef.calls[0]["state"]
+        assert sent_state["previous_user_message"] == "show desserts"
+        assert sent_state["previous_assistant_reply"] == "1. Gulab Jamun 2. Fruit Custard Special"
+        assert sent_state["turn_constraints"] == {"quantity": 1, "cap": 300, "eta": None}
+
+    asyncio.run(run_checks())

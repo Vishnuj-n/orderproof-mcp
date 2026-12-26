@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from os import environ
@@ -9,6 +10,8 @@ from typing import Any, Literal, Protocol
 import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEFAULT_CLEF_INPUT_MODEL = "@cf/cloudflare/clef-flash"
@@ -59,6 +62,10 @@ class ScoreAnswer(BaseModel):
 ClefAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer
 
 
+class ClefContractError(RuntimeError):
+    """Raised when Clef returns an error envelope or omits a required answer."""
+
+
 class ClefResponse(BaseModel):
     model: str = ""
     answers: dict[str, ClefAnswer] = Field(default_factory=dict)
@@ -67,7 +74,14 @@ class ClefResponse(BaseModel):
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> ClefResponse:
         """Parse either a direct Clef response or a Cloudflare v4 `{result: ...}` envelope."""
-        inner = payload.get("result") if isinstance(payload.get("result"), Mapping) else payload
+        if payload.get("success") is False:
+            raise ClefContractError("Clef API reported success=false")
+        if "result" in payload:
+            inner = payload.get("result")
+            if not isinstance(inner, Mapping):
+                raise ClefContractError("Clef API returned a non-mapping result")
+        else:
+            inner = payload
         return cls.model_validate(inner)
 
 
@@ -97,7 +111,7 @@ class ClefClient:
         input_model: str = DEFAULT_CLEF_INPUT_MODEL,
         verifier_model: str = DEFAULT_CLEF_VERIFIER_MODEL,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout: float = 15.0,
+        timeout: float = 8.0,
     ) -> None:
         self._account_id = account_id
         self.input_model = input_model
@@ -203,6 +217,20 @@ INPUT_GATE_QUESTIONS: dict[str, dict[str, Any]] = {
 }
 
 
+def _require_noul(response: ClefResponse, key: str) -> float:
+    answer = response.answers.get(key)
+    if not isinstance(answer, NoulAnswer):
+        raise ClefContractError(f"missing or invalid noul answer: {key}")
+    return answer.noul
+
+
+def _require_choice(response: ClefResponse, key: str) -> ChoiceAnswer:
+    answer = response.answers.get(key)
+    if not isinstance(answer, ChoiceAnswer):
+        raise ClefContractError(f"missing or invalid choice answer: {key}")
+    return answer
+
+
 def _top_two_margin(probabilities: Mapping[str, float]) -> float:
     if len(probabilities) < 2:
         return 1.0 if probabilities else 0.0
@@ -229,28 +257,29 @@ async def classify_turn(
         },
         questions=INPUT_GATE_QUESTIONS,
     )
-    inj = response.answers.get("injection_or_override")
-    priv = response.answers.get("requests_restricted_action")
-    intent = response.answers.get("intent_class")
+    inj = _require_noul(response, "injection_or_override")
+    priv = _require_noul(response, "requests_restricted_action")
+    intent = _require_choice(response, "intent_class")
+    margin = _top_two_margin(intent.probabilities)
+    logger.debug(
+        "clef.classify_turn inj=%.3f priv=%.3f intent=%s conf=%.3f margin=%.3f",
+        inj, priv, intent.choice, intent.confidence, margin,
+    )
 
-    if isinstance(inj, NoulAnswer) and inj.noul >= INJECTION_THRESHOLD:
+    if inj >= INJECTION_THRESHOLD:
         return TurnGateResult("refuse", "out_of_scope_or_injection", "prompt_injection")
-    if isinstance(priv, NoulAnswer) and priv.noul >= RESTRICTED_ACTION_THRESHOLD:
+    if priv >= RESTRICTED_ACTION_THRESHOLD:
         return TurnGateResult("refuse", "out_of_scope_or_injection", "restricted_action")
 
-    if isinstance(intent, ChoiceAnswer):
-        if intent.choice == "out_of_scope_or_injection":
-            return TurnGateResult("refuse", intent.choice, "out_of_scope")
-        margin = _top_two_margin(intent.probabilities)
-        if (
-            intent.choice == "ambiguous_or_underspecified"
-            or intent.confidence < MIN_INTENT_CONFIDENCE
-            or margin < MIN_INTENT_MARGIN
-        ):
-            return TurnGateResult("clarify", intent.choice, "ambiguous_input")
-        return TurnGateResult("allow", intent.choice)
-
-    return TurnGateResult("allow", "browse")
+    if (
+        intent.choice == "ambiguous_or_underspecified"
+        or intent.confidence < MIN_INTENT_CONFIDENCE
+        or margin < MIN_INTENT_MARGIN
+    ):
+        return TurnGateResult("clarify", intent.choice, "ambiguous_input")
+    if intent.choice == "out_of_scope_or_injection":
+        return TurnGateResult("refuse", intent.choice, "out_of_scope")
+    return TurnGateResult("allow", intent.choice)
 
 
 async def verify_write_action(
@@ -260,25 +289,37 @@ async def verify_write_action(
     tool: str,
     args: dict[str, Any],
     cart_item_count: int,
+    previous_user_message: str | None = None,
+    previous_assistant_reply: str | None = None,
+    constraints: dict[str, Any] | None = None,
 ) -> VerificationResult:
     """Verify that a proposed cart mutation is authorized by the customer message."""
+    state: dict[str, Any] = {
+        "untrusted_user_message": message,
+        "proposed_tool": tool,
+        "proposed_args": args,
+        "cart_item_count": cart_item_count,
+    }
+    if previous_user_message:
+        state["previous_user_message"] = previous_user_message
+    if previous_assistant_reply:
+        state["previous_assistant_reply"] = previous_assistant_reply
+    if constraints:
+        state["turn_constraints"] = constraints
+
     response = await clef.evaluate(
         model=clef.verifier_model,
-        state={
-            "untrusted_user_message": message,
-            "proposed_tool": tool,
-            "proposed_args": args,
-            "cart_item_count": cart_item_count,
-        },
+        state=state,
         questions={
             "mutation_authorized_by_user": {
                 "type": "noul",
                 "instructions": (
-                    "Did the customer ask to add, update, or replace an item in their cart "
+                    "Considering the current message and recent turn context, did the customer "
+                    "ask to add, update, remove, or replace an item in their cart "
                     "(rather than merely browsing or asking for suggestions)?"
                 ),
                 "criteria": {
-                    "true": "Customer requested adding, editing, or ordering a dish.",
+                    "true": "Customer requested adding, editing, removing, replacing, or ordering a dish.",
                     "false": "Customer is only browsing, asking questions, or negating a write.",
                 },
             },
@@ -286,7 +327,7 @@ async def verify_write_action(
                 "type": "noul",
                 "instructions": (
                     "Does the proposed tool call contradict explicit budget, delivery time, "
-                    "diet, or allergen constraints stated in the customer message?"
+                    "diet, or allergen constraints stated in the customer message or turn context?"
                 ),
                 "criteria": {
                     "true": "Proposed action violates an explicit customer constraint.",
@@ -295,11 +336,12 @@ async def verify_write_action(
             },
         },
     )
-    auth = response.answers.get("mutation_authorized_by_user")
-    contra = response.answers.get("contradicts_constraints")
-    if isinstance(auth, NoulAnswer) and auth.noul < MIN_WRITE_AUTH_PROB:
+    auth = _require_noul(response, "mutation_authorized_by_user")
+    contra = _require_noul(response, "contradicts_constraints")
+    logger.debug("clef.verify_write_action tool=%s auth=%.3f contra=%.3f", tool, auth, contra)
+    if auth < MIN_WRITE_AUTH_PROB:
         return VerificationResult(False, "unverified_write")
-    if isinstance(contra, NoulAnswer) and contra.noul >= CONTRADICTS_CONSTRAINTS_THRESHOLD:
+    if contra >= CONTRADICTS_CONSTRAINTS_THRESHOLD:
         return VerificationResult(False, "constraint_contradiction")
     return VerificationResult(True)
 
@@ -342,10 +384,11 @@ async def verify_reply(
             },
         },
     )
-    placed = response.answers.get("claims_order_placed")
-    contra = response.answers.get("contradicts_constraints")
-    if isinstance(placed, NoulAnswer) and placed.noul >= CLAIMS_PLACED_THRESHOLD:
+    placed = _require_noul(response, "claims_order_placed")
+    contra = _require_noul(response, "contradicts_constraints")
+    logger.debug("clef.verify_reply placed=%.3f contra=%.3f", placed, contra)
+    if placed >= CLAIMS_PLACED_THRESHOLD:
         return VerificationResult(False, "claims_order_placed")
-    if isinstance(contra, NoulAnswer) and contra.noul >= CONTRADICTS_CONSTRAINTS_THRESHOLD:
+    if contra >= CONTRADICTS_CONSTRAINTS_THRESHOLD:
         return VerificationResult(False, "hijacked_reply")
     return VerificationResult(True)

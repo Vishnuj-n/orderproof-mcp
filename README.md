@@ -19,7 +19,7 @@ It supports isolated `POST /api/eval/token` evaluation identities, Supabase Auth
 | React UI & Supabase Auth / Profiles | Implemented & tested locally | Covered by `tests/test_web_account.py` with configured/mocked transport |
 | PostgreSQL persistence (`TWIGGY_DATABASE_URL`) | Implemented | Restart regression gated on `TWIGGY_TEST_DATABASE_URL` (`survive_restart`) |
 | Docker & GHCR workflow | Configured in repo | [`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml), [`.github/workflows/ghcr-publish.yml`](.github/workflows/ghcr-publish.yml) |
-| Hosted Azure deployment | Not verified in repo | Hosting config is present in `app.py`, but live Azure deployment is unverified |
+| Hosted Azure deployment | Verified for `/`, `/api/eval/token`, and `/mcp` | Live on Azure Container Apps (`orderproof-mcp`); verified `GET /` (200), `POST /mcp` no-bearer (401), all 9 MCP tools, `stale_preview`, cross-user isolation, and Pune placement. Incognito Supabase Auth UI check remains separate. |
 
 ## Evaluator login and tokens
 

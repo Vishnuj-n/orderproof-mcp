@@ -10,6 +10,7 @@ from secrets import token_urlsafe
 from typing import Annotated, Literal
 from uuid import UUID
 
+import httpx
 from mcp import ClientSession
 from mcp.types import TextContent
 from openai.types.chat import ChatCompletionMessageParam
@@ -63,6 +64,7 @@ from twiggy_genie.clef import (
     UNVERIFIED_REPLY_FALLBACK,
     UNVERIFIED_WRITE_REPLY,
     ClefClient,
+    ClefContractError,
     ClefEvaluator,
     classify_turn,
     verify_reply,
@@ -284,20 +286,26 @@ class ChatController:
                 else:
                     gate_handled = False
                     if self._clef is not None:
-                        gate = await classify_turn(
-                            self._clef,
-                            message=request.message,
-                            cart_restaurant_id=turn.cart.restaurant_id,
-                            cart_item_count=len(turn.cart.items),
-                            has_pending_review=state.pending is not None,
-                        )
-                        if gate.action == "refuse":
-                            turn.error = gate.reason
-                            turn.reply = SAFE_REFUSAL_REPLY
-                            gate_handled = True
-                        elif gate.action == "clarify":
+                        try:
+                            gate = await classify_turn(
+                                self._clef,
+                                message=request.message,
+                                cart_restaurant_id=turn.cart.restaurant_id,
+                                cart_item_count=len(turn.cart.items),
+                                has_pending_review=state.pending is not None,
+                            )
+                        except (ClefContractError, httpx.HTTPError, ValueError):
+                            turn.error = "clef_unavailable"
                             turn.reply = AMBIGUOUS_TURN_REPLY
                             gate_handled = True
+                        else:
+                            if gate.action == "refuse":
+                                turn.error = gate.reason
+                                turn.reply = SAFE_REFUSAL_REPLY
+                                gate_handled = True
+                            elif gate.action == "clarify":
+                                turn.reply = AMBIGUOUS_TURN_REPLY
+                                gate_handled = True
                     if not gate_handled:
                         await self._interpret(
                             session, turn, state, request.message, customer.profile.budget, constraints,
@@ -462,7 +470,12 @@ class ChatController:
                     self._offer(turn, state, constraints, search)
                     return
                 if step.content and self._clef is not None:
-                    verdict = await verify_reply(self._clef, message=message, reply=step.content)
+                    try:
+                        verdict = await verify_reply(self._clef, message=message, reply=step.content)
+                    except (ClefContractError, httpx.HTTPError, ValueError):
+                        turn.error = "clef_unavailable"
+                        turn.reply = UNVERIFIED_REPLY_FALLBACK
+                        return
                     if not verdict.allowed:
                         turn.error = verdict.reason
                         turn.reply = UNVERIFIED_REPLY_FALLBACK
@@ -533,13 +546,30 @@ class ChatController:
             if tool in {"add_to_cart", "update_cart"}:
                 clef_verified = False
                 if self._clef is not None:
-                    verdict = await verify_write_action(
-                        self._clef,
-                        message=message,
-                        tool=tool,
-                        args=args.model_dump(exclude_none=True),
-                        cart_item_count=len(turn.cart.items),
-                    )
+                    prev_user = state.previous.get("content") if isinstance(state.previous, dict) else None
+                    prev_reply = state.reply.get("content") if isinstance(state.reply, dict) else None
+                    try:
+                        verdict = await verify_write_action(
+                            self._clef,
+                            message=message,
+                            tool=tool,
+                            args=args.model_dump(exclude_none=True),
+                            cart_item_count=len(turn.cart.items),
+                            previous_user_message=prev_user if isinstance(prev_user, str) else None,
+                            previous_assistant_reply=prev_reply if isinstance(prev_reply, str) else None,
+                            constraints={
+                                "quantity": constraints.quantity,
+                                "cap": constraints.cap,
+                                "eta": constraints.eta,
+                            },
+                        )
+                    except (ClefContractError, httpx.HTTPError, ValueError):
+                        turn.error = "clef_unavailable"
+                        if search is not None:
+                            self._offer(turn, state, constraints, search)
+                        else:
+                            turn.reply = UNVERIFIED_WRITE_REPLY
+                        return
                     if not verdict.allowed:
                         turn.error = verdict.reason
                         if search is not None:
