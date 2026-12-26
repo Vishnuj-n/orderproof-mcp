@@ -8,9 +8,8 @@ from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion
 
 from tests.helpers import patch_in_memory_mcp
-
 from twiggy_genie.app import create_app
-from twiggy_genie.chat import ChatController, ChatRequest
+from twiggy_genie.chat import ChatController
 from twiggy_genie.clef import (
     AMBIGUOUS_TURN_REPLY,
     SAFE_REFUSAL_REPLY,
