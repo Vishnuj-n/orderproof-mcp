@@ -282,3 +282,58 @@ def test_chat_spending_limit_syncs_with_commerce_order_limit(monkeypatch):
         assert status["checkout"]["order_limit"] == 150
         assert refused.status_code == 422
         assert refused.json()["detail"]["code"] == "order_limit_exceeded"
+
+
+def test_chat_stream_logs_model_request_limit_error(monkeypatch, caplog):
+    monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
+    monkeypatch.setenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")
+    app = create_app()
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        with caplog.at_level("WARNING", logger="twiggy_genie.app"):
+            response = http.post(
+                "/api/chat/stream",
+                json={"message": "Bro, find me chicken biryani for under 300 rupees"},
+            )
+        assert response.status_code == 200
+        assert '"error":"model_request_limit"' in response.text
+        assert "Chat turn ended with error=model_request_limit" in caplog.text
+
+
+def test_chat_has_no_request_limit_by_default(monkeypatch):
+    monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
+    monkeypatch.delenv("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", raising=False)
+    model = ScriptedModel([text_completion("Chicken biryani options coming up.")])
+    monkeypatch.setattr("twiggy_genie.chat.create_model_client", lambda: (model, "fake"))
+    app = create_app()
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        turn = http.post(
+            "/api/chat",
+            json={"message": "Bro, find me chicken biryani for under 300 rupees"},
+        ).raise_for_status().json()
+        assert turn["error"] is None
+        assert turn["reply"] == "Chicken biryani options coming up."
+
+
+def test_create_model_client_supports_unified_llm_env_vars(tmp_path, monkeypatch):
+    from twiggy_genie.llm import create_model_client
+
+    for key in ("LLM_PROVIDER", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_DEPLOYMENT"):
+        monkeypatch.delenv(key, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "LLM_BASE_URL=https://example.openai.azure.com/openai/v1/\n"
+        "LLM_API_KEY=test-key\n"
+        "LLM_MODEL=gpt-5.4-mini\n",
+        encoding="utf-8",
+    )
+    client, model_name = create_model_client(env_file)
+    assert model_name == "gpt-5.4-mini"
+    assert str(client.base_url) == "https://example.openai.azure.com/openai/v1/"

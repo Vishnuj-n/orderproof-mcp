@@ -196,6 +196,12 @@ async def chat_events(
     async def run() -> None:
         try:
             turn = await controller.turn(customer, token, body, observer=observer)
+            if turn.error is not None:
+                LOG.warning(
+                    "Chat turn ended with error=%s (status=%s)",
+                    turn.error,
+                    turn.usage.error_status,
+                )
             events.put_nowait(ChatReplyEvent(turn=turn))
         except Exception as error:  # noqa: BLE001 - translate failures after stream headers are sent
             LOG.warning("Chat stream failed (%s)", type(error).__name__)
@@ -434,9 +440,10 @@ def create_app(
             async with accounts.customer_lock(customer.id):
                 return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
 
+        limit_env = environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "").strip()
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
-            int(environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "0")),
+            int(limit_env) if limit_env else None,
             on_order_limit=save_order_limit,
         )
         accounts = SupabaseAccounts.from_environment(supabase_transport)

@@ -171,13 +171,13 @@ class ChatController:
     def __init__(
         self,
         mcp_url: str,
-        request_limit: int,
-        model_factory=create_model_client,
+        request_limit: int | None = None,
+        model_factory=None,
         on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
-        self._model = ModelRunner(request_limit, model_factory)
+        self._model = ModelRunner(request_limit, model_factory or create_model_client)
         self._conversations: dict[UUID, Conversation] = {}
 
     async def close(self) -> None:
