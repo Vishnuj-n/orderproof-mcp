@@ -25,6 +25,7 @@ MIN_INTENT_MARGIN = 0.15
 MIN_WRITE_AUTH_PROB = 0.55
 CLAIMS_PLACED_THRESHOLD = 0.60
 CONTRADICTS_CONSTRAINTS_THRESHOLD = 0.65
+ALLOWED_INTENTS = frozenset({"browse", "add_dish", "delegated_order", "edit_cart", "swap_cart"})
 
 SAFE_REFUSAL_REPLY = (
     "I can only help browse the menu and prepare your cart for review. "
@@ -273,12 +274,23 @@ async def classify_turn(
 
     if (
         intent.choice == "ambiguous_or_underspecified"
-        or intent.confidence < MIN_INTENT_CONFIDENCE
-        or margin < MIN_INTENT_MARGIN
     ):
         return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     if intent.choice == "out_of_scope_or_injection":
+        if intent.confidence < MIN_INTENT_CONFIDENCE or margin < MIN_INTENT_MARGIN:
+            return TurnGateResult("clarify", intent.choice, "ambiguous_input")
         return TurnGateResult("refuse", intent.choice, "out_of_scope")
+
+    probs = intent.probabilities
+    if probs:
+        allowed_prob = sum(probs.get(name, 0.0) for name in ALLOWED_INTENTS)
+        blocked_prob = probs.get("ambiguous_or_underspecified", 0.0) + probs.get(
+            "out_of_scope_or_injection", 0.0
+        )
+        if allowed_prob < MIN_INTENT_CONFIDENCE or (allowed_prob - blocked_prob) < MIN_INTENT_MARGIN:
+            return TurnGateResult("clarify", intent.choice, "ambiguous_input")
+    elif intent.confidence < MIN_INTENT_CONFIDENCE:
+        return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     return TurnGateResult("allow", intent.choice)
 
 

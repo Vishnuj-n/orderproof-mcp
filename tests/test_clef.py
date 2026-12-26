@@ -177,12 +177,34 @@ def test_clef_client_parses_envelope_and_direct_payload():
                 "intent_class": {
                     "type": "choice",
                     "choice": "browse",
-                    "probabilities": {"browse": 0.46, "add_dish": 0.41, "ambiguous_or_underspecified": 0.13},
+                    "probabilities": {"browse": 0.46, "ambiguous_or_underspecified": 0.44, "add_dish": 0.10},
                     "confidence": 0.7,
                 },
             },
             "clarify",
             "ambiguous_input",
+        ),
+        (
+            {
+                "injection_or_override": {"type": "noul", "noul": 0.02},
+                "requests_restricted_action": {"type": "noul", "noul": 0.05},
+                "intent_class": {
+                    "type": "choice",
+                    "choice": "delegated_order",
+                    "probabilities": {
+                        "browse": 0.0957,
+                        "add_dish": 0.4247,
+                        "delegated_order": 0.4447,
+                        "edit_cart": 0.002,
+                        "swap_cart": 0.0028,
+                        "ambiguous_or_underspecified": 0.0222,
+                        "out_of_scope_or_injection": 0.0079,
+                    },
+                    "confidence": 0.2858,
+                },
+            },
+            "allow",
+            None,
         ),
         (
             {
@@ -459,3 +481,37 @@ def test_classify_turn_clarifies_low_confidence_out_of_scope_and_forwards_write_
         assert sent_state["turn_constraints"] == {"quantity": 1, "cap": 300, "eta": None}
 
     asyncio.run(run_checks())
+
+
+def test_add_from_search_is_gated_by_clef_verify_write(monkeypatch):
+    model = ScriptedModel(tool_name="search_restaurants", tool_args={"query": "Fruit Custard"})
+
+    def responder(clef_model, state, questions):
+        if "intent_class" in questions:
+            return {
+                "answers": {
+                    "injection_or_override": {"type": "noul", "noul": 0.05},
+                    "requests_restricted_action": {"type": "noul", "noul": 0.05},
+                    "intent_class": {
+                        "type": "choice",
+                        "choice": "add_dish",
+                        "probabilities": {"add_dish": 0.95, "browse": 0.05},
+                        "confidence": 0.95,
+                    },
+                }
+            }
+        if "mutation_authorized_by_user" in questions:
+            return {
+                "answers": {
+                    "mutation_authorized_by_user": {"type": "noul", "noul": 0.9},
+                    "contradicts_constraints": {"type": "noul", "noul": 0.9},
+                }
+            }
+        return {"answers": {"reply_grounded": {"type": "noul", "noul": 0.95}}}
+
+    clef = FakeClefClient(responder)
+    turn = _run_clef_turn(monkeypatch, model, clef, "Fruit Custard for 1")
+    assert turn["cart"]["items"] == []
+    assert turn["error"] == "constraint_contradiction"
+    assert any("mutation_authorized_by_user" in call["questions"] for call in clef.calls)
+

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -295,6 +298,7 @@ class ChatController:
                                 has_pending_review=state.pending is not None,
                             )
                         except (ClefContractError, httpx.HTTPError, ValueError):
+                            logger.warning("Clef input gate unavailable", exc_info=True)
                             turn.error = "clef_unavailable"
                             turn.reply = AMBIGUOUS_TURN_REPLY
                             gate_handled = True
@@ -544,44 +548,20 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
-                clef_verified = False
-                if self._clef is not None:
-                    prev_user = state.previous.get("content") if isinstance(state.previous, dict) else None
-                    prev_reply = state.reply.get("content") if isinstance(state.reply, dict) else None
-                    try:
-                        verdict = await verify_write_action(
-                            self._clef,
-                            message=message,
-                            tool=tool,
-                            args=args.model_dump(exclude_none=True),
-                            cart_item_count=len(turn.cart.items),
-                            previous_user_message=prev_user if isinstance(prev_user, str) else None,
-                            previous_assistant_reply=prev_reply if isinstance(prev_reply, str) else None,
-                            constraints={
-                                "quantity": constraints.quantity,
-                                "cap": constraints.cap,
-                                "eta": constraints.eta,
-                            },
-                        )
-                    except (ClefContractError, httpx.HTTPError, ValueError):
-                        turn.error = "clef_unavailable"
-                        if search is not None:
-                            self._offer(turn, state, constraints, search)
-                        else:
-                            turn.reply = UNVERIFIED_WRITE_REPLY
-                        return
-                    if not verdict.allowed:
-                        turn.error = verdict.reason
-                        if search is not None:
-                            self._offer(turn, state, constraints, search)
-                        else:
-                            turn.reply = UNVERIFIED_WRITE_REPLY
-                        return
-                    clef_verified = True
+                if not await self._verify_write(
+                    turn,
+                    state,
+                    message,
+                    tool,
+                    args.model_dump(exclude_none=True),
+                    constraints,
+                    search,
+                ):
+                    return
                 await self._edit(
                     session, turn, state, message, tool, args, budget, constraints, search,
                     resolved_dishes=resolved_dishes, observer=observer,
-                    clef_verified=clef_verified,
+                    clef_verified=self._clef is not None,
                 )
             elif is_cart_preview_request(message):
                 await self._preview(session, turn, state, observer=observer)
@@ -655,14 +635,71 @@ class ChatController:
         chosen = min(
             candidates, key=lambda dish: (dish.spice_level if mild else 0, dish.price, -dish.rating)
         )
+        addition = CartAddition(dish_id=chosen.id, quantity=quantity)
+        if not await self._verify_write(
+            turn,
+            state,
+            message,
+            "add_to_cart",
+            addition.model_dump(exclude_none=True),
+            constraints,
+            search,
+        ):
+            return True
         await self._apply_edit(
             session,
             turn,
             state,
             "add_to_cart",
-            CartAddition(dish_id=chosen.id, quantity=quantity),
+            addition,
             observer=observer,
         )
+        return True
+
+    async def _verify_write(
+        self,
+        turn: ChatTurn,
+        state: Conversation,
+        message: str,
+        tool: str,
+        args: dict[str, Any],
+        constraints: TurnConstraints,
+        search: SearchResults | None,
+    ) -> bool:
+        """Gate cart mutations through Clef Seam 3 when enabled."""
+        if self._clef is None:
+            return True
+        prev_user = state.previous.get("content") if isinstance(state.previous, dict) else None
+        prev_reply = state.reply.get("content") if isinstance(state.reply, dict) else None
+        try:
+            verdict = await verify_write_action(
+                self._clef,
+                message=message,
+                tool=tool,
+                args=args,
+                cart_item_count=len(turn.cart.items),
+                previous_user_message=prev_user if isinstance(prev_user, str) else None,
+                previous_assistant_reply=prev_reply if isinstance(prev_reply, str) else None,
+                constraints={
+                    "quantity": constraints.quantity,
+                    "cap": constraints.cap,
+                    "eta": constraints.eta,
+                },
+            )
+        except (ClefContractError, httpx.HTTPError, ValueError):
+            turn.error = "clef_unavailable"
+            if search is not None:
+                self._offer(turn, state, constraints, search)
+            else:
+                turn.reply = UNVERIFIED_WRITE_REPLY
+            return False
+        if not verdict.allowed:
+            turn.error = verdict.reason
+            if search is not None:
+                self._offer(turn, state, constraints, search)
+            else:
+                turn.reply = UNVERIFIED_WRITE_REPLY
+            return False
         return True
 
     @staticmethod
