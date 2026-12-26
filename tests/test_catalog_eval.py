@@ -364,3 +364,34 @@ def test_eval_combines_extra_intents_in_dry_run(tmp_path) -> None:
             )
         )
     assert sliced["selected_ids"] == list(range(101, 121))
+
+
+@requires_catalog
+def test_search_menus_ranks_fuzzy_typo_alternatives_first():
+    from pathlib import Path
+    from uuid import uuid4
+    from twiggy_genie.catalog import RestaurantSearch, load_menus, search_menus
+    from twiggy_genie.evaluation import DEMO_ADDRESSES, EvaluationCustomer, EvaluationProfile
+
+    menus = load_menus(Path("data/twiggy_genie_v1"))
+    customer = EvaluationCustomer(
+        id=uuid4(),
+        profile=EvaluationProfile(
+            city="Bengaluru",
+            diet="veg",
+            allergens=[],
+            budget=500,
+        ),
+        address=DEMO_ADDRESSES["Bengaluru"],
+    )
+    results = search_menus(
+        menus,
+        customer,
+        RestaurantSearch(query="rasamalai"),
+        DEMO_ADDRESSES["Bengaluru"],
+        budget_limit=500,
+    )
+    assert results.code == "no_matches"
+    assert results.alternatives
+    alt_names = [dish.name for match in results.alternatives for dish in match.dishes]
+    assert any("rasmalai" in name.casefold() for name in alt_names)

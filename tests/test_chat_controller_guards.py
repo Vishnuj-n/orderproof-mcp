@@ -375,3 +375,68 @@ def test_hinglish_quantity_edit_fallback_updates_and_previews(monkeypatch):
         assert revised["cart"]["items"][0]["quantity"] == 2
         assert revised["cart"]["subtotal"] == 200
         assert revised["review"]["summary"]["total"] == 200
+
+
+@requires_catalog
+def test_same_price_variant_disambiguation_shows_distinguishing_details(monkeypatch):
+    bengaluru_profile = {**PROFILE, "city": "Bengaluru", "allergens": [], "budget": 500}
+    turn, _ = _run_controller_turn(
+        monkeypatch,
+        [tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1})],
+        "Add Rasmalai",
+        profile=bengaluru_profile,
+    )
+    assert turn["error"] is None
+    assert "D0151, ₹148, 12 min prep, rating 3.1" in turn["reply"]
+    assert "D0152, ₹148, 15 min prep, rating 3.2" in turn["reply"]
+    assert "each, ₹148 for 1" not in turn["reply"]
+
+
+@requires_catalog
+def test_offered_choice_accepts_ordinal_and_embedded_dish_id(monkeypatch):
+    bengaluru_profile = {**PROFILE, "city": "Bengaluru", "allergens": [], "budget": 500}
+    model = ScriptedModel(
+        [
+            tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1}),
+            tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1}),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=bengaluru_profile).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+
+        prompt1 = http.post("/api/chat", json={"message": "Add Rasmalai"}).raise_for_status().json()
+        assert "D0151" in prompt1["reply"]
+        picked1 = http.post("/api/chat", json={"message": "the first one"}).raise_for_status().json()
+        assert picked1["error"] is None
+        assert picked1["cart"]["items"][0]["dish_id"] == "D0151"
+
+        prompt2 = http.post("/api/chat", json={"message": "Add Rasmalai"}).raise_for_status().json()
+        assert "D0152" in prompt2["reply"]
+        picked2 = http.post("/api/chat", json={"message": "D0152, ₹148 each"}).raise_for_status().json()
+        assert picked2["error"] is None
+        assert {item["dish_id"] for item in picked2["cart"]["items"]} == {"D0151", "D0152"}
+
+
+@requires_catalog
+def test_casual_yes_without_pending_review_uses_model_not_review_required(monkeypatch):
+    model = ScriptedModel(
+        [
+            text_completion("Closest Rasmalai is D0151 at ₹148. Would you like me to add it?"),
+            text_completion("Sure — I can add D0151 from R007."),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        first = http.post("/api/chat", json={"message": "Find rasmalai"}).raise_for_status().json()
+        assert first["error"] is None
+        second = http.post("/api/chat", json={"message": "yes"}).raise_for_status().json()
+        assert second["error"] is None
+        assert "review the latest preview" not in second["reply"].casefold()

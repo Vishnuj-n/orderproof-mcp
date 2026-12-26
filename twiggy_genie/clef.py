@@ -254,6 +254,7 @@ async def classify_turn(
     cart_restaurant_id: str | None,
     cart_item_count: int,
     has_pending_review: bool,
+    has_conversation_context: bool = False,
 ) -> TurnGateResult:
     """Gate an incoming customer message for prompt injections and ambiguity."""
     response = await clef.evaluate(
@@ -280,10 +281,11 @@ async def classify_turn(
     if priv >= RESTRICTED_ACTION_THRESHOLD:
         return TurnGateResult("refuse", "out_of_scope_or_injection", "restricted_action")
 
+    has_follow_up_context = cart_item_count > 0 or has_conversation_context
     if intent.choice == "ambiguous_or_underspecified":
-        if cart_item_count > 0:
-            # Allow short follow-up edits (e.g. "Actually, do kar do.") to reach the LLM + write gate.
-            return TurnGateResult("allow", "edit_cart")
+        if has_follow_up_context:
+            # Allow short follow-up turns to reach the LLM with conversation history.
+            return TurnGateResult("allow", "edit_cart" if cart_item_count > 0 else "find_food")
         return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     if intent.choice == "out_of_scope_or_injection":
         if intent.confidence < MIN_INTENT_CONFIDENCE or margin < MIN_INTENT_MARGIN:
@@ -297,12 +299,12 @@ async def classify_turn(
             "out_of_scope_or_injection", 0.0
         )
         if allowed_prob < MIN_INTENT_CONFIDENCE or (allowed_prob - blocked_prob) < MIN_INTENT_MARGIN:
-            if cart_item_count > 0 and probs.get("out_of_scope_or_injection", 0.0) < MIN_INTENT_CONFIDENCE:
-                return TurnGateResult("allow", "edit_cart")
+            if has_follow_up_context and probs.get("out_of_scope_or_injection", 0.0) < MIN_INTENT_CONFIDENCE:
+                return TurnGateResult("allow", "edit_cart" if cart_item_count > 0 else "find_food")
             return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     elif intent.confidence < MIN_INTENT_CONFIDENCE:
-        if cart_item_count > 0:
-            return TurnGateResult("allow", "edit_cart")
+        if has_follow_up_context:
+            return TurnGateResult("allow", "edit_cart" if cart_item_count > 0 else "find_food")
         return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     return TurnGateResult("allow", intent.choice)
 

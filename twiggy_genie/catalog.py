@@ -1,5 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from re import findall
 from typing import Annotated, Literal
@@ -90,6 +91,18 @@ def _words(text: str) -> set[str]:
 
 def _category_words(text: str) -> set[str]:
     return {_CATEGORY_ALIASES.get(word, word) for word in _words(text)}
+
+
+def _fuzzy_overlap(query: set[str], candidates: set[str]) -> float:
+    score = 0.0
+    for word in query:
+        best = max(
+            (SequenceMatcher(None, word, candidate).ratio() for candidate in candidates),
+            default=0.0,
+        )
+        if best >= 0.7:
+            score += best
+    return score
 
 
 _CATEGORY_ALIASES = {"dessert": "desserts", "sweet": "desserts", "sweets": "desserts"}
@@ -202,7 +215,7 @@ def search_menus(
     if filters.max_price is not None:
         max_price = min(max_price, filters.max_price)
     restaurants: list[RestaurantMatch] = []
-    alternatives: list[tuple[tuple[int, bool, int, bool, int], Restaurant, DishEstimate]] = []
+    alternatives: list[tuple[tuple[int, float, bool, int, bool, int], Restaurant, DishEstimate]] = []
     for menu in menus.values():
         restaurant = menu.restaurant
         if restaurant.city != city or not restaurant.is_open:
@@ -238,6 +251,7 @@ def search_menus(
             else:
                 rank = (
                     -len(query & dish_words),
+                    -round(_fuzzy_overlap(query, dish_words), 2),
                     not cuisine_matches,
                     dish.price,
                     eta is None,

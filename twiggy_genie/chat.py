@@ -172,12 +172,36 @@ class SwapChoice:
     edit: CartEdit
 
 
+def _resolve_offered_choice(message: str, offered: dict[str, str]) -> str | None:
+    if not offered:
+        return None
+    mentioned = extract_dish_ids(message)
+    if len(mentioned) == 1:
+        candidate = next(iter(mentioned))
+        if candidate in offered:
+            return candidate
+    keys = list(offered)
+    lowered = message.casefold()
+    ordinals = (
+        (("first", "1st", "option 1", "number 1"), 0),
+        (("second", "2nd", "option 2", "number 2"), 1),
+        (("third", "3rd", "option 3", "number 3"), 2),
+    )
+    for tokens, index in ordinals:
+        if index < len(keys) and any(token in lowered for token in tokens):
+            return keys[index]
+    if len(keys) > 1 and "last" in lowered.split():
+        return keys[-1]
+    return None
+
+
 @dataclass
 class Conversation:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: tuple[ChatReview, CheckoutChallenge] | None = None
     previous: ChatCompletionMessageParam | None = None
     reply: ChatCompletionMessageParam | None = None
+    history: list[ChatCompletionMessageParam] = field(default_factory=list)
     cap: int | None = None
     choice: tuple[TurnConstraints, dict[str, str]] | None = None
     swap: SwapChoice | None = None
@@ -233,7 +257,18 @@ class ChatController:
             state.swap = None
             dish_id = request.message.upper().rstrip(".")
             confirming_swap = swap is not None and dish_id == swap.edit.replacement_dish_id
-            if is_approval(request.message):
+            casual_yes = (
+                request.message.strip().casefold().rstrip(".!")
+                in {"yes", "yeah", "yep", "sure", "ok", "okay"}
+            )
+            treat_as_approval = is_approval(request.message) and not (
+                casual_yes
+                and state.pending is None
+                and request.review_id is None
+                and swap is None
+                and state.reply is not None
+            )
+            if treat_as_approval:
                 if swap is not None:
                     state.swap = swap
                     turn.reply = f"Reply with {swap.edit.replacement_dish_id} to make the swap."
@@ -249,6 +284,7 @@ class ChatController:
                 constraints = TurnConstraints.from_message(request.message, state.cap)
                 offered = state.choice
                 state.choice = None
+                chosen = _resolve_offered_choice(request.message, offered[1]) if offered else None
                 if confirming_swap:
                     assert swap is not None
                     if cart.revision != swap.revision:
@@ -257,7 +293,7 @@ class ChatController:
                         await self._apply_edit(
                             session, turn, state, "update_cart", swap.edit, observer=observer
                         )
-                elif offered and dish_id in offered[1]:
+                elif offered and chosen is not None:
                     await self._persist_cap(customer, state, constraints.cap)
                     previous = offered[0]
                     constraints = TurnConstraints(
@@ -265,8 +301,8 @@ class ChatController:
                         constraints.quantity or previous.quantity,
                     )
                     await self._edit(
-                        session, turn, state, request.message, "add_to_cart",
-                        ChatAddition(dish_id=dish_id, restaurant_id=offered[1][dish_id]),
+                        session, turn, state, chosen, "add_to_cart",
+                        ChatAddition(dish_id=chosen, restaurant_id=offered[1][chosen]),
                         customer.profile.budget, constraints, None, observer=observer,
                     )
                 elif is_negated_write(request.message):
@@ -290,6 +326,7 @@ class ChatController:
                                 cart_restaurant_id=turn.cart.restaurant_id,
                                 cart_item_count=len(turn.cart.items),
                                 has_pending_review=state.pending is not None,
+                                has_conversation_context=bool(state.history),
                             )
                         except (ClefContractError, httpx.HTTPError, ValueError):
                             logger.warning("Clef input gate unavailable", exc_info=True)
@@ -312,6 +349,10 @@ class ChatController:
                         )
             state.previous = {"role": "user", "content": request.message}
             state.reply = {"role": "assistant", "content": turn.reply}
+            if turn.error is None and turn.reply:
+                state.history.extend([state.previous, state.reply])
+                if len(state.history) > 6:
+                    state.history = state.history[-6:]
             return turn
 
     async def _persist_cap(
@@ -399,7 +440,9 @@ class ChatController:
             for dish_id, restaurant_id in resolved_dishes.items()
         ]
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": SYSTEM}]
-        if state.previous is not None and state.reply is not None:
+        if state.history:
+            messages.extend(state.history)
+        elif state.previous is not None and state.reply is not None:
             messages.extend([state.previous, state.reply])
         edit_quantity = (
             parse_cart_edit_quantity(message, constraints)
@@ -947,9 +990,15 @@ class ChatController:
                 if not identifiers and len(variants) > 1 and priced != [selected]:
                     choices = []
                     eligible = {}
+                    same_price = len({dish.price for dish in variants}) < len(variants)
                     for dish in variants:
                         total = dish.price * args.quantity
-                        cost = f"{dish.id}, ₹{dish.price} each, ₹{total} for {args.quantity}"
+                        if args.quantity == 1:
+                            cost = f"{dish.id}, ₹{dish.price}"
+                        else:
+                            cost = f"{dish.id}, ₹{dish.price} each, ₹{total} for {args.quantity}"
+                        if same_price:
+                            cost += f", {dish.prep_minutes} min prep, rating {dish.rating}"
                         limit = constraints.cap if constraints.cap is not None else budget
                         if turn.cart.subtotal + total > limit:
                             cost += f", above the ₹{limit} budget"

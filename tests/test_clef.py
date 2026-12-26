@@ -556,3 +556,16 @@ def test_classify_turn_allows_ambiguous_followup_when_cart_has_items():
     assert cart_gate.action == "allow"
     assert cart_gate.intent == "edit_cart"
 
+    followup_gate = asyncio.run(
+        classify_turn(
+            ambig_clef,
+            message="show me all places that give it",
+            cart_restaurant_id=None,
+            cart_item_count=0,
+            has_pending_review=False,
+            has_conversation_context=True,
+        )
+    )
+    assert followup_gate.action == "allow"
+    assert followup_gate.intent == "find_food"
+
