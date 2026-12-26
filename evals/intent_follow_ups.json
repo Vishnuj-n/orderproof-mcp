@@ -1,0 +1,64 @@
+{
+  "1": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "2": [
+    { "message": "Add Idli Sambar D2429", "expected_dish_id": "D2429", "expected_quantity": 1 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "4": [
+    { "message": "Add Chilli Paneer D0053", "expected_dish_id": "D0053", "expected_quantity": 1 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "8": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "11": [
+    { "message": "Add Fruit Custard Special D0562 for two", "expected_dish_id": "D0562", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "18": [
+    { "message": "Add Idli Sambar D1026 for two", "expected_dish_id": "D1026", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "22": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "25": [
+    { "message": "Add Rasmalai D0151 for two", "expected_dish_id": "D0151", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "32": [
+    { "message": "Add Idli Sambar D2429 for two", "expected_dish_id": "D2429", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "36": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "39": [
+    { "message": "Add Chilli Paneer D0053 for two", "expected_dish_id": "D0053", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "113": [
+    { "message": "Add Gulab Jamun Combo D0569", "expected_dish_id": "D0569", "expected_quantity": 1 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "114": [
+    { "message": "Add Fruit Custard Special D0562 for two", "expected_dish_id": "D0562", "expected_quantity": 2 },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "117": [
+    { "message": "Yes", "approve_review": true },
+    { "message": "Yes", "approve_review": true }
+  ],
+  "118": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "119": [
+    { "message": "Yes", "approve_review": true }
+  ],
+  "120": [
+    { "message": "Yes", "approve_review": true },
+    { "message": "Yes", "approve_review": true }
+  ]
+}

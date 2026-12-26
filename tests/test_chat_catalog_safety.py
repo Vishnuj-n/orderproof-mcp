@@ -1,12 +1,9 @@
 import json
-from contextlib import asynccontextmanager
 
-import httpx2
 from fastapi.testclient import TestClient
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 from openai.types.chat import ChatCompletion
 
+from tests.helpers import patch_in_memory_mcp
 from twiggy_genie.app import create_app
 from twiggy_genie.catalog import Dish, Restaurant
 from twiggy_genie.chat import ChatController
@@ -103,20 +100,7 @@ def test_hostile_catalog_cannot_control_chat_mutations(tmp_path, monkeypatch):
     model = AdversarialModel()
     app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
 
-    @asynccontextmanager
-    async def local_mcp(url, token):
-        async with (
-            httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=app),
-                headers={"Authorization": f"Bearer {token}"},
-            ) as http,
-            streamable_http_client(url, http_client=http) as streams,
-            ClientSession(*streams) as session,
-        ):
-            await session.initialize()
-            yield session
-
-    monkeypatch.setattr("twiggy_genie.chat.connect_mcp", local_mcp)
+    patch_in_memory_mcp(monkeypatch, app)
 
     with TestClient(app) as http:
         profile = {"city": "Pune", "diet": "veg", "allergens": [], "budget": 500, "address": CUSTOMER_ADDRESS}

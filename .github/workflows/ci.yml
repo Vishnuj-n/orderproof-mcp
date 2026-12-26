@@ -12,7 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NO_PROXY: 127.0.0.1,localhost
-      no_proxy: 127.0.0.1,localhost
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

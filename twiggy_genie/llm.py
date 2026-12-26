@@ -21,6 +21,13 @@ def create_model_client(env_file: Path = DEFAULT_ENV_FILE) -> tuple[AsyncOpenAI,
     """Create an async OpenAI SDK client and return its model or deployment name."""
     settings = dotenv_values(env_file, interpolate=False)
     settings.update(environ)
+
+    if (settings.get("LLM_API_KEY") or "").strip():
+        api_key = _required(settings, "LLM_API_KEY")
+        base_url = _required(settings, "LLM_BASE_URL")
+        model = _required(settings, "LLM_MODEL")
+        return AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0, timeout=20), model
+
     provider = (settings.get("LLM_PROVIDER") or "").strip().lower()
     if not provider:
         configured = [
@@ -31,7 +38,9 @@ def create_model_client(env_file: Path = DEFAULT_ENV_FILE) -> tuple[AsyncOpenAI,
             if (settings.get(key) or "").strip()
         ]
         if len(configured) != 1:
-            raise ValueError("Set LLM_PROVIDER to gemini or azure and configure its credentials.")
+            raise ValueError(
+                "Configure LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL (or set GEMINI_API_KEY / AZURE_OPENAI_*)."
+            )
         provider = configured[0]
 
     if provider == "gemini":

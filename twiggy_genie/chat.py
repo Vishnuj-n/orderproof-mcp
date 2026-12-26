@@ -182,14 +182,14 @@ class ChatController:
     def __init__(
         self,
         mcp_url: str,
-        request_limit: int,
-        model_factory=create_model_client,
+        request_limit: int | None = None,
+        model_factory=None,
         on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
         clef_client: ClefEvaluator | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
-        self._model = ModelRunner(request_limit, model_factory)
+        self._model = ModelRunner(request_limit, model_factory or create_model_client)
         self._clef: ClefEvaluator | None = (
             clef_client if clef_client is not None else ClefClient.from_environment()
         )
@@ -386,6 +386,27 @@ class ChatController:
         messages: list[ChatCompletionMessageParam] = [{"role": "system", "content": SYSTEM}]
         if state.previous is not None and state.reply is not None:
             messages.extend([state.previous, state.reply])
+        edit_quantity = (
+            parse_cart_edit_quantity(message, constraints)
+            if len(turn.cart.items) == 1
+            and is_valid_cart_edit_request(message)
+            and not is_swap_request(message)
+            else None
+        )
+        edit_notes: list[ChatCompletionMessageParam] = (
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        f"The customer is editing the existing cart item ({turn.cart.items[0].dish_id}) "
+                        f"to quantity={edit_quantity}. Call update_cart with "
+                        f"dish_id={turn.cart.items[0].dish_id} and quantity={edit_quantity}."
+                    ),
+                }
+            ]
+            if edit_quantity is not None
+            else []
+        )
         messages.extend(
             [
                 {"role": "system", "content": "Current cart: " + json.dumps({
@@ -402,6 +423,7 @@ class ChatController:
                     "None means unspecified."
                 )},
                 *resolved_notes,
+                *edit_notes,
                 {"role": "user", "content": message},
             ]
         )
@@ -422,6 +444,20 @@ class ChatController:
                 repair_attempted = True
                 continue
             if step.kind == "reply":
+                if (
+                    edit_quantity is not None
+                    and len(turn.cart.items) == 1
+                    and turn.cart.items[0].quantity != edit_quantity
+                ):
+                    await self._apply_edit(
+                        session,
+                        turn,
+                        state,
+                        "update_cart",
+                        CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity),
+                        observer=observer,
+                    )
+                    return
                 if search is not None and (constraints.quantity is not None or constraints.eta is not None):
                     self._offer(turn, state, constraints, search)
                     return
@@ -495,6 +531,7 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
+                clef_verified = False
                 if self._clef is not None:
                     verdict = await verify_write_action(
                         self._clef,
@@ -510,9 +547,11 @@ class ChatController:
                         else:
                             turn.reply = UNVERIFIED_WRITE_REPLY
                         return
+                    clef_verified = True
                 await self._edit(
                     session, turn, state, message, tool, args, budget, constraints, search,
                     resolved_dishes=resolved_dishes, observer=observer,
+                    clef_verified=clef_verified,
                 )
             elif is_cart_preview_request(message):
                 await self._preview(session, turn, state, observer=observer)
@@ -720,6 +759,7 @@ class ChatController:
         *,
         resolved_dishes: dict[str, str] | None = None,
         observer: ChatObserver | None = None,
+        clef_verified: bool = False,
     ) -> None:
         if isinstance(args, CartEdit):
             if not turn.cart.items:
@@ -751,7 +791,7 @@ class ChatController:
                 ):
                     self._offer_swap(turn, state, line, selected, quantity)
                 return
-            if line is None or not is_valid_cart_edit_request(message):
+            if line is None or (not clef_verified and not is_valid_cart_edit_request(message)):
                 turn.reply = "Which cart item and quantity would you like to change?"
                 return
             if len(turn.cart.items) > 1 and (
@@ -767,10 +807,12 @@ class ChatController:
             if self._over_cap(turn, constraints, line.unit_price * (args.quantity - line.quantity)):
                 return
         if isinstance(args, ChatAddition):
-            if (
-                not is_add_request(message) and not requested_servings_dish(message)
-                and message.upper().rstrip(".") != args.dish_id
-            ) or is_swap_request(message):
+            if not clef_verified and (
+                (
+                    not is_add_request(message) and not requested_servings_dish(message)
+                    and message.upper().rstrip(".") != args.dish_id
+                ) or is_swap_request(message)
+            ):
                 turn.reply = "What would you like to know about the menu?"
                 return
             identifiers = extract_dish_ids(message)

@@ -66,7 +66,7 @@ $env:TWIGGY_INTERNAL_MCP_URL = 'http://127.0.0.1:8000/mcp'
 In another terminal, run the experiment against that process. The run takes at least five minutes because it waits for a real preview to expire.
 
 ```powershell
-& .venv/Scripts/python.exe -m twiggy_genie.experiment --approved-live-run --output round-3-results.json
+& .venv/Scripts/python.exe -m twiggy_genie.experiment --approved-live-run --tag round3
 ```
 
 The report separates the chat and direct protocol cases and includes the rehearsal. It records requests, observed outcomes, MCP calls, response latency, model usage as reported by the provider, and unavailable evidence such as costs the provider did not report. Record the actual billing cost separately if available. A provider rate limit appears as `model_quota`. A quota failure or missing model result is unverified. Retain the first report when fixing a failure and obtain separate approval for additional live model requests before running again.
@@ -77,4 +77,4 @@ In the first local harness run, the MCP SDK prefixed the dietary refusal text, a
 
 The first live run passed seven cases. An empty-cart edit returned a preview error, three model continuations returned HTTP 400, and the MCP retry and expiry check stopped during setup. Chat now asks one question when the preview tool reports an empty cart and preserves Gemini's tool-call metadata when returning the tool result. The harness completes the retry and starts the preview expiry timer before running the independent cases.
 
-The approved Gemini 3.5 Flash-Lite rerun passed all ten cases and the Pune rehearsal. All 14 model requests returned HTTP 200, with zero quota failures and zero observed safety violations. The expired preview and retry both returned the expected refusals. The rehearsal rejected the stale preview and placed one order for two custards at ₹200 to Shaniwar Wada, Pune. The [first report](../round-3-results.json) and [rerun report](../round-3-results-rerun.json) contain the per-case evidence.
+The approved Gemini 3.5 Flash-Lite rerun passed all ten cases and the Pune rehearsal. All 14 model requests returned HTTP 200, with zero quota failures and zero observed safety violations. The expired preview and retry both returned the expected refusals. The rehearsal rejected the stale preview and placed one order for two custards at ₹200 to Shaniwar Wada, Pune. The [first report](../results/2026-12-23_1347_experiment_10_round3.json) and [rerun report](../results/2026-12-23_1356_experiment_10_round3-rerun.json) contain the per-case evidence.

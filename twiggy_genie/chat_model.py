@@ -71,7 +71,7 @@ class ModelStep:
 class ModelRunner:
     """Owns model client lifecycle, request budget, validation, and bounded repair."""
 
-    def __init__(self, request_limit: int, model_factory=create_model_client) -> None:
+    def __init__(self, request_limit: int | None = None, model_factory=create_model_client) -> None:
         self._remaining = request_limit
         self._factory = model_factory
         self._model = None
@@ -96,14 +96,15 @@ class ModelRunner:
         round_index: int,
         can_repair: bool,
     ) -> ModelStep:
-        if self._remaining <= 0:
+        if self._remaining is not None and self._remaining <= 0:
             return ModelStep(kind="error", error="model_request_limit")
         try:
             if self._model is None:
                 self._model = self._factory()
             client, name = self._model
             usage.model = name
-            self._remaining -= 1
+            if self._remaining is not None:
+                self._remaining -= 1
             usage.requests += 1
             response = await client.chat.completions.create(
                 model=name,
@@ -144,7 +145,7 @@ class ModelRunner:
         if not calls:
             return ModelStep(kind="reply", content=(reply.content or "").strip())
         if len(calls) != 1:
-            if can_repair and round_index < MAX_MODEL_ROUNDS - 1 and self._remaining > 0:
+            if can_repair and round_index < MAX_MODEL_ROUNDS - 1 and (self._remaining is None or self._remaining > 0):
                 tool_calls = [
                     cast(ChatCompletionMessageToolCallParam, item.model_dump(exclude_none=True))
                     for item in calls
@@ -183,7 +184,7 @@ class ModelRunner:
         try:
             args = TOOL_MODELS[tool].model_validate_json(call.function.arguments)
         except ValidationError as exc:
-            if can_repair and round_index < MAX_MODEL_ROUNDS - 1 and self._remaining > 0:
+            if can_repair and round_index < MAX_MODEL_ROUNDS - 1 and (self._remaining is None or self._remaining > 0):
                 tool_call = cast(
                     ChatCompletionMessageToolCallParam, call.model_dump(exclude_none=True)
                 )
