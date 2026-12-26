@@ -22,7 +22,7 @@ from twiggy_genie.catalog import (
 )
 from twiggy_genie.chat_intent import DISH_ID
 from twiggy_genie.domain import DEMO_ADDRESSES, City, Diet, NonBlank, canonical_allergen
-from twiggy_genie.experiment import Customer, Result
+from twiggy_genie.experiment import Customer, Result, default_result_path
 
 DEFAULT_BUDGET = 500
 STOP_ERRORS = {"model_quota", "model_request_limit", "model_unavailable"}
@@ -375,6 +375,7 @@ async def run_intents(
                 usage_responses=sum(case["usage_responses"] for case in cases),
                 stopped=stopped,
             )
+            output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
@@ -385,12 +386,29 @@ async def run_intents(
     return report
 
 
+def _print_intent_summary(report: dict, output: Path) -> None:
+    v = report["verdicts"]
+    rate = report["task_success_rate"]
+    rate_str = f"{rate * 100:.1f}%" if rate is not None else "n/a"
+    latency = report["mean_chat_latency_ms"]
+    latency_str = f"{latency:.0f} ms" if latency is not None else "n/a"
+    print(
+        f"\nIntent eval summary ({output}): "
+        f"pass={v['pass']}/{report['task_success_rate_denominator']} ({rate_str}), "
+        f"fail={v['fail']}, needs_review={v['needs_review']}, "
+        f"unresolved={v['unresolved']}, unverified={v['unverified']}, "
+        f"safety_violations={report['constraint_violations']}, "
+        f"model_requests={report['model_requests']}, mean_latency={latency_str}"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--dataset", type=Path, default=Path("data/twiggy_genie_v1/intents.json"))
     parser.add_argument("--count", type=int, default=25)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--tag", default=None, help="Optional suffix for auto-named result files.")
     parser.add_argument(
         "--follow-ups", type=Path,
         help="Optional JSON mapping intent IDs to scripted turns. Only explicit approvals send a review ID.",
@@ -403,17 +421,18 @@ def main() -> None:
         "--approved-live-run", action="store_true", help="Use the server's live model."
     )
     args = parser.parse_args()
+    output = args.output or default_result_path("intent-eval", args.count, args.tag)
     report = asyncio.run(
         run_intents(
             f"http://127.0.0.1:{args.port}",
             args.dataset,
-            args.output,
+            output,
             count=args.count,
             dry_run=args.dry_run,
             follow_ups=args.follow_ups,
         )
     )
-    print(json.dumps({key: value for key, value in report.items() if key != "cases"}, indent=2))
+    _print_intent_summary(report, output)
     if report["setup_passes"] != args.count or report["stopped"]:
         raise SystemExit(1)
 

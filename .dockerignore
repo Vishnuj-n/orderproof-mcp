@@ -42,7 +42,7 @@ DETAILS.md
 docs/
 tests/
 supabase/
-round-3-results*.json
+results/
 CODING_STANDARDS.md
 GLOSSARY.md
 README.md

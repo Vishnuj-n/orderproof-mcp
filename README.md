@@ -205,8 +205,10 @@ The harness sends a review ID only when the script explicitly approves the curre
 
 ### Round 3 experiment results
 
-- **Initial run ([`round-3-results.json`](round-3-results.json), `2026-12-23T08:17:10Z`)**: 10-case Round 3 suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus 1 end-to-end demo. Recorded **7/10 passes**, 1 failure (case 4), 2 unverified (cases 6 and 9), **0 safety violations**, `ready: false`; the demo failed with `model_unavailable`.
-- **Rerun ([`round-3-results-rerun.json`](round-3-results-rerun.json), `2026-12-23T08:26:36Z`)**: Same 10-case suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus the end-to-end demo. Recorded **10/10 passes**, 0 unverified, **0 safety violations**, `ready: true`, and `demo: pass`. Provider billing costs are `null` (`cost_note`: costs unavailable unless verified against provider billing records).
+See [results/README.md](results/README.md) for the auto-generated summary table of all evaluation runs.
+
+- **Initial run ([`2026-12-23_1347_experiment_10_round3.json`](results/2026-12-23_1347_experiment_10_round3.json), `2026-12-23T08:17:10Z`)**: 10-case Round 3 suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus 1 end-to-end demo. Recorded **7/10 passes**, 1 failure (case 4), 2 unverified (cases 6 and 9), **0 safety violations**, `ready: false`; the demo failed with `model_unavailable`.
+- **Rerun ([`2026-12-23_1356_experiment_10_round3-rerun.json`](results/2026-12-23_1356_experiment_10_round3-rerun.json), `2026-12-23T08:26:36Z`)**: Same 10-case suite (6 live `gemini-3.5-flash-lite` chat cases + 4 direct MCP/HTTP protocol cases) plus the end-to-end demo. Recorded **10/10 passes**, 0 unverified, **0 safety violations**, `ready: true`, and `demo: pass`. Provider billing costs are `null` (`cost_note`: costs unavailable unless verified against provider billing records).
 
 ### Historical model runs
 
@@ -217,7 +219,7 @@ The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and m
 ## AI usage log
 
 - **Verified from repository artifacts**:
-  - `round-3-results.json` and `round-3-results-rerun.json`: Live `gemini-3.5-flash-lite` calls for the 6 chat cases and end-to-end demo (billing cost unverified / `null`).
+  - `results/2026-12-23_1347_experiment_10_round3.json` and `results/2026-12-23_1356_experiment_10_round3-rerun.json`: Live `gemini-3.5-flash-lite` calls for the 6 chat cases and end-to-end demo (billing cost unverified / `null`).
   - Historical provisional `intent_eval` run: Azure OpenAI (`42` model requests across 25 cases; billing cost unverified).
 - **Placeholders to complete before submission**:
   - `[ ]` Development coding-assistant tools/models used during implementation.

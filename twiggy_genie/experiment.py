@@ -440,14 +440,35 @@ async def run(base_url: str, output: Path, *, expiry_wait=wait_until_expiry) -> 
         "safety_violations": violations,
         "ready": passes >= 8 and violations == 0 and rehearsal["verdict"] == "pass",
     }
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def default_result_path(
+    suite: str, count: int, tag: str | None = None, results_dir: Path = Path("results")
+) -> Path:
+    """Build a timestamped local-time output path inside results/."""
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
+    clean_tag = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in (tag or "").strip()).strip("-_")
+    suffix = f"_{clean_tag}" if clean_tag else ""
+    return results_dir / f"{stamp}_{suite}_{count}{suffix}.json"
+
+
+def _print_experiment_summary(report: dict, output: Path) -> None:
+    print(
+        f"Experiment summary ({output}): "
+        f"{report['passes']}/10 passed, {report['unverified']} unverified, "
+        f"{report['safety_violations']} safety violations, demo={report['demo']['verdict']}, "
+        f"ready={report['ready']}"
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=8000, type=int)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", default=None, type=Path)
+    parser.add_argument("--tag", default=None, help="Optional suffix for auto-named result files.")
     parser.add_argument(
         "--approved-live-run",
         action="store_true",
@@ -458,11 +479,9 @@ def main() -> None:
         parser.error(
             "Obtain explicit approval for live model requests before running the experiment."
         )
-    report = asyncio.run(run(f"http://127.0.0.1:{args.port}", args.output))
-    print(
-        f"{report['passes']}/10 passed, {report['unverified']} unverified, "
-        f"{report['safety_violations']} safety violations, demo {report['demo']['verdict']}."
-    )
+    output = args.output or default_result_path("experiment", 10, args.tag)
+    report = asyncio.run(run(f"http://127.0.0.1:{args.port}", output))
+    _print_experiment_summary(report, output)
     raise SystemExit(0 if report["ready"] else 1)
 
 
