@@ -187,6 +187,17 @@ function Ordering({ client, profile, onProfile }: {
   const transcript = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    const abort = new AbortController()
+    api(client, '/api/orders', { signal: abort.signal })
+      .then(response => response.json())
+      .then((orders: Order[]) => {
+        if (!abort.signal.aborted && orders.length) setOrder(orders[orders.length - 1])
+      })
+      .catch(() => undefined)
+    return () => abort.abort()
+  }, [client])
+
+  useEffect(() => {
     let current: AbortController | null = null
     const syncCart = async () => {
       if (request.current || current) return
