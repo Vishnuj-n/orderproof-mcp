@@ -317,3 +317,40 @@ def test_unrecognized_allergen_warns_without_rejecting_profile() -> None:
             budget=500,
         )
     assert not caught
+
+
+def test_eval_combines_extra_intents_in_dry_run(tmp_path) -> None:
+    extra = Path("evals/adversarial_intents.json")
+    output = tmp_path / "combined-dry-run.json"
+    with run_server(create_app()) as base_url:
+        report = asyncio.run(
+            run_intents(
+                base_url,
+                CATALOG / "intents.json",
+                output,
+                count=60,
+                dry_run=True,
+                extra_intents=extra,
+            )
+        )
+    assert report["task_success_rate_denominator"] == 60
+    assert report["setup_passes"] == 60
+    assert report["model_requests"] == 0
+    assert len(report["selected_ids"]) == 60
+    assert report["selected_ids"][:3] == [1, 2, 3]
+    assert report["selected_ids"][-3:] == [118, 119, 120]
+    assert all(case["catalog_note"] is None for case in report["cases"] if case["intent"]["id"] >= 101)
+
+    with run_server(create_app()) as base_url:
+        sliced = asyncio.run(
+            run_intents(
+                base_url,
+                CATALOG / "intents.json",
+                tmp_path / "extra-only.json",
+                count=20,
+                dry_run=True,
+                extra_intents=extra,
+                offset=40,
+            )
+        )
+    assert sliced["selected_ids"] == list(range(101, 121))

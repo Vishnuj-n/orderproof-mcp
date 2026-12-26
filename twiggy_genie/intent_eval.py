@@ -254,11 +254,15 @@ async def exercise(intent, customer, result, menus, note, record, follow_ups: Se
 async def run_intents(
     base_url: str, dataset: Path, output: Path, *, count: int, dry_run: bool,
     follow_ups: Path | None = None,
+    extra_intents: Path | None = None,
+    offset: int = 0,
 ):
     intents = TypeAdapter(list[Intent]).validate_json(dataset.read_bytes())
+    if extra_intents is not None:
+        intents.extend(TypeAdapter(list[Intent]).validate_json(extra_intents.read_bytes()))
     intent_ids = {intent.id for intent in intents}
-    if len(intent_ids) != len(intents) or not 1 <= count <= len(intents):
-        raise ValueError("The dataset needs unique IDs and enough intents for the requested count.")
+    if len(intent_ids) != len(intents) or offset < 0 or count < 1 or offset + count > len(intents):
+        raise ValueError("The dataset needs unique IDs and enough intents for the requested slice.")
     scripts = (
         TypeAdapter(dict[int, list[FollowUp]]).validate_json(follow_ups.read_bytes())
         if follow_ups is not None else {}
@@ -266,7 +270,7 @@ async def run_intents(
     if scripts.keys() - intent_ids:
         raise ValueError("Follow-ups refer to an intent ID outside the original dataset.")
     menus = load_menus(dataset.parent)
-    selected = intents[:count]
+    selected = intents[offset : offset + count]
     cases = []
     report = {
         "recorded_at": datetime.now(UTC).isoformat(),
@@ -406,7 +410,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--dataset", type=Path, default=Path("data/twiggy_genie_v1/intents.json"))
-    parser.add_argument("--count", type=int, default=25)
+    parser.add_argument(
+        "--extra-intents", type=Path, default=None,
+        help="Optional JSON list of additional intents appended to --dataset without modifying it.",
+    )
+    parser.add_argument("--count", type=int, default=None)
+    parser.add_argument("--offset", type=int, default=0, help="Number of leading intents to skip.")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--tag", default=None, help="Optional suffix for auto-named result files.")
     parser.add_argument(
@@ -421,19 +430,30 @@ def main() -> None:
         "--approved-live-run", action="store_true", help="Use the server's live model."
     )
     args = parser.parse_args()
-    output = args.output or default_result_path("intent-eval", args.count, args.tag)
+    count = args.count
+    if count is None:
+        if args.extra_intents is not None:
+            total = len(TypeAdapter(list[Intent]).validate_json(args.dataset.read_bytes())) + len(
+                TypeAdapter(list[Intent]).validate_json(args.extra_intents.read_bytes())
+            )
+            count = total - args.offset
+        else:
+            count = 25
+    output = args.output or default_result_path("intent-eval", count, args.tag)
     report = asyncio.run(
         run_intents(
             f"http://127.0.0.1:{args.port}",
             args.dataset,
             output,
-            count=args.count,
+            count=count,
             dry_run=args.dry_run,
             follow_ups=args.follow_ups,
+            extra_intents=args.extra_intents,
+            offset=args.offset,
         )
     )
     _print_intent_summary(report, output)
-    if report["setup_passes"] != args.count or report["stopped"]:
+    if report["setup_passes"] != count or report["stopped"]:
         raise SystemExit(1)
 
 

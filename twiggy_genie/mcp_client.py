@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-import httpx2
+import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -20,7 +20,7 @@ async def connect_mcp(url: str, token: str) -> AsyncIterator[ClientSession]:
     ):
         raise ValueError("Set the internal MCP URL to http://127.0.0.1:<port>/mcp.")
     async with (
-        httpx2.AsyncClient(
+        httpx.AsyncClient(
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
             trust_env=False,
