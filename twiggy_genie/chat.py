@@ -57,6 +57,17 @@ from twiggy_genie.chat_model import (
     ModelRunner,
     ModelUsage,
 )
+from twiggy_genie.clef import (
+    AMBIGUOUS_TURN_REPLY,
+    SAFE_REFUSAL_REPLY,
+    UNVERIFIED_REPLY_FALLBACK,
+    UNVERIFIED_WRITE_REPLY,
+    ClefClient,
+    ClefEvaluator,
+    classify_turn,
+    verify_reply,
+    verify_write_action,
+)
 from twiggy_genie.commerce import (
     AdditionalApprovalRequired,
     Cart,
@@ -174,14 +185,20 @@ class ChatController:
         request_limit: int,
         model_factory=create_model_client,
         on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
+        clef_client: ClefEvaluator | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
         self._model = ModelRunner(request_limit, model_factory)
+        self._clef: ClefEvaluator | None = (
+            clef_client if clef_client is not None else ClefClient.from_environment()
+        )
         self._conversations: dict[UUID, Conversation] = {}
 
     async def close(self) -> None:
         await self._model.close()
+        if self._clef is not None:
+            await self._clef.close()
 
     async def turn(
         self, customer: EvaluationCustomer, token: str, request: ChatRequest,
@@ -265,10 +282,27 @@ class ChatController:
                         session, turn, state, request.message, constraints, observer=observer
                     )
                 else:
-                    await self._interpret(
-                        session, turn, state, request.message, customer.profile.budget, constraints,
-                        observer=observer,
-                    )
+                    gate_handled = False
+                    if self._clef is not None:
+                        gate = await classify_turn(
+                            self._clef,
+                            message=request.message,
+                            cart_restaurant_id=turn.cart.restaurant_id,
+                            cart_item_count=len(turn.cart.items),
+                            has_pending_review=state.pending is not None,
+                        )
+                        if gate.action == "refuse":
+                            turn.error = gate.reason
+                            turn.reply = SAFE_REFUSAL_REPLY
+                            gate_handled = True
+                        elif gate.action == "clarify":
+                            turn.reply = AMBIGUOUS_TURN_REPLY
+                            gate_handled = True
+                    if not gate_handled:
+                        await self._interpret(
+                            session, turn, state, request.message, customer.profile.budget, constraints,
+                            observer=observer,
+                        )
             state.previous = {"role": "user", "content": request.message}
             state.reply = {"role": "assistant", "content": turn.reply}
             return turn
@@ -391,6 +425,12 @@ class ChatController:
                 if search is not None and (constraints.quantity is not None or constraints.eta is not None):
                     self._offer(turn, state, constraints, search)
                     return
+                if step.content and self._clef is not None:
+                    verdict = await verify_reply(self._clef, message=message, reply=step.content)
+                    if not verdict.allowed:
+                        turn.error = verdict.reason
+                        turn.reply = UNVERIFIED_REPLY_FALLBACK
+                        return
                 turn.reply = step.content
                 if turn.reply:
                     return
@@ -455,6 +495,21 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
+                if self._clef is not None:
+                    verdict = await verify_write_action(
+                        self._clef,
+                        message=message,
+                        tool=tool,
+                        args=args.model_dump(exclude_none=True),
+                        cart_item_count=len(turn.cart.items),
+                    )
+                    if not verdict.allowed:
+                        turn.error = verdict.reason
+                        if search is not None:
+                            self._offer(turn, state, constraints, search)
+                        else:
+                            turn.reply = UNVERIFIED_WRITE_REPLY
+                        return
                 await self._edit(
                     session, turn, state, message, tool, args, budget, constraints, search,
                     resolved_dishes=resolved_dishes, observer=observer,
