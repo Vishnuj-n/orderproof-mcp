@@ -246,15 +246,7 @@ class ChatController:
                 await self._preview(session, turn, state, observer=observer)
             else:
                 state.pending = None
-                previous_cap = state.cap
                 constraints = TurnConstraints.from_message(request.message, state.cap)
-                state.cap = constraints.cap
-                if (
-                    self._on_order_limit is not None
-                    and constraints.cap is not None
-                    and constraints.cap != previous_cap
-                ):
-                    await self._on_order_limit(customer, constraints.cap)
                 offered = state.choice
                 state.choice = None
                 if confirming_swap:
@@ -266,6 +258,7 @@ class ChatController:
                             session, turn, state, "update_cart", swap.edit, observer=observer
                         )
                 elif offered and dish_id in offered[1]:
+                    await self._persist_cap(customer, state, constraints.cap)
                     previous = offered[0]
                     constraints = TurnConstraints(
                         constraints.cap, constraints.eta or previous.eta,
@@ -283,6 +276,7 @@ class ChatController:
                 elif not turn.cart.items and is_empty_cart_quantity_edit(request.message):
                     turn.reply = EMPTY_CART_QUESTION
                 elif is_milder_swap_request(request.message):
+                    await self._persist_cap(customer, state, constraints.cap)
                     await self._suggest_milder(
                         session, turn, state, request.message, constraints, observer=observer
                     )
@@ -311,6 +305,7 @@ class ChatController:
                                 turn.reply = AMBIGUOUS_TURN_REPLY
                                 gate_handled = True
                     if not gate_handled:
+                        await self._persist_cap(customer, state, constraints.cap)
                         await self._interpret(
                             session, turn, state, request.message, customer.profile.budget, constraints,
                             observer=observer,
@@ -318,6 +313,14 @@ class ChatController:
             state.previous = {"role": "user", "content": request.message}
             state.reply = {"role": "assistant", "content": turn.reply}
             return turn
+
+    async def _persist_cap(
+        self, customer: EvaluationCustomer, state: Conversation, cap: int | None
+    ) -> None:
+        previous_cap = state.cap
+        state.cap = cap
+        if self._on_order_limit is not None and cap is not None and cap != previous_cap:
+            await self._on_order_limit(customer, cap)
 
     async def _approve(
         self,
@@ -461,12 +464,23 @@ class ChatController:
                     and len(turn.cart.items) == 1
                     and turn.cart.items[0].quantity != edit_quantity
                 ):
+                    edit = CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity)
+                    if not await self._verify_write(
+                        turn,
+                        state,
+                        message,
+                        "update_cart",
+                        edit.model_dump(exclude_none=True),
+                        constraints,
+                        search,
+                    ):
+                        return
                     await self._apply_edit(
                         session,
                         turn,
                         state,
                         "update_cart",
-                        CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity),
+                        edit,
                         observer=observer,
                     )
                     return

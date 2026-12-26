@@ -348,9 +348,9 @@ def create_app(
         )
 
     @mcp.tool()
-    async def view_cart() -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
+    async def view_cart(ctx: Context) -> Annotated[CallToolResult, CommerceToolOutput[Cart]]:
         """Read your cart, including its subtotal in rupees before fees and its revision."""
-        return await mcp_action(commerce.view_cart)
+        return await mcp_action(commerce.view_cart, ctx)
 
     @mcp.tool()
     async def add_to_cart(
@@ -564,11 +564,11 @@ def create_app(
         service, owner, token = session
         async with service.customer_lock(owner):
             previous = await service.profile(owner, token)
-            if previous != profile:
-                await run_in_threadpool(commerce.profile_changed, profile.customer(owner))
             saved = await service.profile(owner, token, profile)
             if saved is None:
                 raise SupabaseUnavailable
+            if previous != profile:
+                await run_in_threadpool(commerce.profile_changed, profile.customer(owner))
         return saved
 
     @app.exception_handler(CartError)
