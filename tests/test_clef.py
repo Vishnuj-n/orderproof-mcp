@@ -7,7 +7,12 @@ import pytest
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion
 
-from tests.helpers import patch_in_memory_mcp, requires_catalog
+from tests.helpers import (
+    ScriptedModel as HelperScriptedModel,
+    patch_in_memory_mcp,
+    requires_catalog,
+    tool_call_completion,
+)
 from twiggy_genie.app import create_app
 from twiggy_genie.chat import ChatController
 from twiggy_genie.clef import (
@@ -388,6 +393,18 @@ def test_chat_controller_clef_gates_injection_ambiguity_and_outputs(monkeypatch)
     assert len(turn5["cart"]["items"]) == 1
     assert turn5["cart"]["items"][0]["dish_id"] == "D0562"
 
+    # 6. Seam 3 + clef_verified allows natural anaphora ("add it then") without naming the dish
+    turn6 = _run_clef_turn(
+        monkeypatch,
+        model,
+        FakeClefClient(verified_add_verifier),
+        "add it then",
+    )
+    assert turn6["error"] is None
+    assert turn6["cart"]["revision"] == 1
+    assert len(turn6["cart"]["items"]) == 1
+    assert turn6["cart"]["items"][0]["dish_id"] == "D0562"
+
 
 @requires_catalog
 def test_clef_fails_closed_on_missing_answers_and_error_envelopes(monkeypatch):
@@ -636,5 +653,109 @@ def test_classify_turn_allows_high_qty_order_when_not_prompt_injection():
     )
     assert gate.action == "allow"
     assert gate.intent == "add_dish"
+
+
+@requires_catalog
+def test_clef_write_verifier_error_keeps_regex_fallbacks(monkeypatch):
+    def flaky_verifier(model_id, state, questions):
+        if "mutation_authorized_by_user" in questions:
+            raise httpx.ConnectError("clef down")
+        if "intent_class" in questions:
+            return {
+                "answers": {
+                    "injection_or_override": {"type": "noul", "noul": 0.01},
+                    "intent_class": {
+                        "type": "choice",
+                        "choice": "add_dish",
+                        "probabilities": {"add_dish": 0.95, "browse": 0.05},
+                        "confidence": 0.95,
+                    },
+                }
+            }
+        return {
+            "answers": {
+                "claims_order_placed": {"type": "noul", "noul": 0.01},
+                "contradicts_constraints": {"type": "noul", "noul": 0.02},
+            }
+        }
+
+    model = HelperScriptedModel(
+        [
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1},
+            )
+        ]
+    )
+    turn = _run_clef_turn(
+        monkeypatch, model, FakeClefClient(flaky_verifier), "add it then"
+    )
+    # Because Clef failed open, clef_verified must remain False and names_dish blocks the unverified write
+    assert turn["cart"]["revision"] == 0
+    assert turn["cart"]["items"] == []
+    assert turn["reply"] == "Which dish would you like me to add?"
+
+
+@requires_catalog
+def test_clef_verified_allows_natural_update_cart_quantity_and_swap(monkeypatch):
+    def allow_all_clef(model_id, state, questions):
+        if "intent_class" in questions:
+            return {
+                "answers": {
+                    "injection_or_override": {"type": "noul", "noul": 0.01},
+                    "intent_class": {
+                        "type": "choice",
+                        "choice": "edit_cart",
+                        "probabilities": {"edit_cart": 0.95, "browse": 0.05},
+                        "confidence": 0.95,
+                    },
+                }
+            }
+        if "mutation_authorized_by_user" in questions:
+            return {
+                "answers": {
+                    "mutation_authorized_by_user": {"type": "noul", "noul": 0.95},
+                    "contradicts_constraints": {"type": "noul", "noul": 0.02},
+                }
+            }
+        return {
+            "answers": {
+                "claims_order_placed": {"type": "noul", "noul": 0.01},
+                "contradicts_constraints": {"type": "noul", "noul": 0.02},
+            }
+        }
+
+    model = HelperScriptedModel(
+        [
+            # First turn adds D0562
+            tool_call_completion(
+                "add_to_cart",
+                {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1},
+            ),
+            # Second turn: "double it" -> LLM sends quantity=2, no digit in message
+            tool_call_completion(
+                "update_cart",
+                {"dish_id": "D0562", "quantity": 2},
+            ),
+        ]
+    )
+    app = create_app(
+        chat=ChatController(
+            "http://127.0.0.1/mcp",
+            20,
+            lambda: (model, "fake"),
+            clef_client=FakeClefClient(allow_all_clef),
+        )
+    )
+    patch_in_memory_mcp(monkeypatch, app)
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        add_turn = http.post("/api/chat", json={"message": "Add Fruit Custard Special"}).raise_for_status().json()
+        assert add_turn["cart"]["items"][0]["quantity"] == 1
+        edit_turn = http.post("/api/chat", json={"message": "double it"}).raise_for_status().json()
+        assert edit_turn["error"] is None
+        assert edit_turn["cart"]["items"][0]["quantity"] == 2
+
 
 

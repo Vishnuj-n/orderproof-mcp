@@ -559,7 +559,11 @@ class ChatController:
                     "restaurant_id": turn.cart.restaurant_id,
                     "subtotal": turn.cart.subtotal,
                     "items": [
-                        line.model_dump(exclude={"name"}) for line in turn.cart.items[:32]
+                        {
+                            **line.model_dump(exclude={"name"}),
+                            "name": _catalog_label(line.name, line.dish_id),
+                        }
+                        for line in turn.cart.items[:32]
                         if is_dish_id(line.dish_id)
                     ],
                 })},
@@ -596,7 +600,7 @@ class ChatController:
                     and turn.cart.items[0].quantity != edit_quantity
                 ):
                     edit = CartEdit(dish_id=turn.cart.items[0].dish_id, quantity=edit_quantity)
-                    if not await self._verify_write(
+                    allowed, _ = await self._verify_write(
                         turn,
                         state,
                         message,
@@ -604,7 +608,8 @@ class ChatController:
                         edit.model_dump(exclude_none=True),
                         constraints,
                         search,
-                    ):
+                    )
+                    if not allowed:
                         return
                     await self._apply_edit(
                         session,
@@ -695,7 +700,7 @@ class ChatController:
                 )
                 continue
             if tool in {"add_to_cart", "update_cart"}:
-                if not await self._verify_write(
+                allowed, clef_verified = await self._verify_write(
                     turn,
                     state,
                     message,
@@ -703,12 +708,13 @@ class ChatController:
                     args.model_dump(exclude_none=True),
                     constraints,
                     search,
-                ):
+                )
+                if not allowed:
                     return
                 await self._edit(
                     session, turn, state, message, tool, args, budget, constraints, search,
                     resolved_dishes=resolved_dishes, observer=observer,
-                    clef_verified=self._clef is not None,
+                    clef_verified=clef_verified,
                 )
             elif is_cart_preview_request(message):
                 await self._preview(session, turn, state, observer=observer)
@@ -783,7 +789,7 @@ class ChatController:
             candidates, key=lambda dish: (dish.spice_level if mild else 0, dish.price, -dish.rating)
         )
         addition = CartAddition(dish_id=chosen.id, quantity=quantity)
-        if not await self._verify_write(
+        allowed, _ = await self._verify_write(
             turn,
             state,
             message,
@@ -791,7 +797,8 @@ class ChatController:
             addition.model_dump(exclude_none=True),
             constraints,
             search,
-        ):
+        )
+        if not allowed:
             return True
         await self._apply_edit(
             session,
@@ -812,10 +819,14 @@ class ChatController:
         args: dict[str, Any],
         constraints: TurnConstraints,
         search: SearchResults | None,
-    ) -> bool:
-        """Gate cart mutations through Clef Seam 3 when enabled."""
+    ) -> tuple[bool, bool]:
+        """Gate cart mutations through Clef Seam 3 when enabled.
+
+        Returns ``(allowed, verified)`` where ``verified`` is ``True`` only when
+        Clef actually ran and returned a valid verdict.
+        """
         if self._clef is None:
-            return True
+            return True, False
         prev_user = state.previous.get("content") if isinstance(state.previous, dict) else None
         prev_reply = state.reply.get("content") if isinstance(state.reply, dict) else None
         try:
@@ -838,15 +849,15 @@ class ChatController:
                 "Clef write verifier unavailable; ignoring and continuing",
                 exc_info=True,
             )
-            return True
+            return True, False
         if not verdict.allowed:
             turn.error = verdict.reason
             if search is not None:
                 self._offer(turn, state, constraints, search)
             else:
                 turn.reply = UNVERIFIED_WRITE_REPLY
-            return False
-        return True
+            return False, True
+        return True, True
 
     @staticmethod
     def _swap_line(cart: Cart, message: str) -> CartItem | None:
@@ -981,7 +992,10 @@ class ChatController:
                 return
             line = next((item for item in turn.cart.items if item.dish_id == args.dish_id), None)
             if args.replacement_dish_id is not None:
-                if not is_swap_request(message) or line is None or line != self._swap_line(turn.cart, message):
+                if line is None or (
+                    not clef_verified
+                    and (not is_swap_request(message) or line != self._swap_line(turn.cart, message))
+                ):
                     turn.reply = "Which cart item would you like to replace?"
                     return
                 menu = await self._call(
@@ -1008,12 +1022,12 @@ class ChatController:
             if line is None or (not clef_verified and not is_valid_cart_edit_request(message)):
                 turn.reply = "Which cart item and quantity would you like to change?"
                 return
-            if len(turn.cart.items) > 1 and (
+            if not clef_verified and len(turn.cart.items) > 1 and (
                 args.dish_id not in message.upper() and line.name.casefold() not in message.casefold()
             ):
                 turn.reply = "Which cart item would you like to change?"
                 return
-            quantity = parse_cart_edit_quantity(message, constraints)
+            quantity = args.quantity if clef_verified else parse_cart_edit_quantity(message, constraints)
             if quantity is None:
                 turn.reply = "What quantity would you like for that cart item?"
                 return
@@ -1062,7 +1076,8 @@ class ChatController:
                     return
                 selected_label = _catalog_label(selected.name, selected.id)
                 if not identifiers and (
-                    selected_label == selected.id or not names_dish(message, selected)
+                    selected_label == selected.id
+                    or (not clef_verified and not names_dish(message, selected))
                 ):
                     if search is not None:
                         self._offer(turn, state, constraints, search)
