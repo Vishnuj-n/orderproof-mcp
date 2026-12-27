@@ -559,8 +559,8 @@ def test_search_restaurants_tool_error_does_not_crash_interpret_or_recover(monke
 
 @requires_catalog
 def test_in_chat_no_peanuts_syncs_with_commerce_and_blocks_cart_writes(monkeypatch):
-    from twiggy_genie.catalog import load_menus
     from tests.helpers import DEFAULT_CATALOG_DIR
+    from twiggy_genie.catalog import load_menus
 
     menus = load_menus(DEFAULT_CATALOG_DIR)
     dishes_by_id = {d.id: d for m in menus.values() for d in m.dishes}

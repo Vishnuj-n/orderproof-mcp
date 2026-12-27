@@ -7,8 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletion
 
+from tests.helpers import ScriptedModel as HelperScriptedModel
 from tests.helpers import (
-    ScriptedModel as HelperScriptedModel,
     patch_in_memory_mcp,
     requires_catalog,
     tool_call_completion,
@@ -455,6 +455,7 @@ def test_clef_client_records_http_status_on_span(monkeypatch):
             recorded.append(kwargs)
 
     from contextlib import contextmanager
+
     import twiggy_genie.clef as clef_module
 
     @contextmanager

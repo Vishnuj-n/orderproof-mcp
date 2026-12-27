@@ -25,7 +25,6 @@ from twiggy_genie.catalog import (
     RestaurantSearch,
     SearchResults,
 )
-from twiggy_genie.domain import canonical_allergen
 from twiggy_genie.chat_catalog import (
     _catalog_label,
     _model_catalog,
@@ -86,6 +85,7 @@ from twiggy_genie.commerce import (
     PlacedOrder,
     Placement,
 )
+from twiggy_genie.domain import canonical_allergen
 from twiggy_genie.evaluation import EvaluationCustomer
 from twiggy_genie.llm import create_model_client
 from twiggy_genie.mcp_client import connect_mcp
