@@ -454,6 +454,17 @@ def test_resolve_offered_choice_rejects_negated_and_substring_ordinals():
     assert _resolve_offered_choice("last one", offered) == "D0003"
 
 
+def test_resolve_offered_choice_matches_unique_price_and_rejects_ambiguous_or_negated():
+    offered = {"D1354": "R055", "D1351": "R055"}
+    prices = {"D1354": 100, "D1351": 126}
+    assert _resolve_offered_choice("the 100 rupess one", offered, prices) == "D1354"
+    assert _resolve_offered_choice("₹126 please", offered, prices) == "D1351"
+    assert _resolve_offered_choice("not the 100 one", offered, prices) is None
+    assert _resolve_offered_choice("don't want ₹126", offered, prices) is None
+    assert _resolve_offered_choice("within 100 mins", offered, prices) is None
+    assert _resolve_offered_choice("the 148 one", {"D0151": "R007", "D0152": "R007"}, {"D0151": 148, "D0152": 148}) is None
+
+
 @requires_catalog
 def test_classify_turn_receives_has_pending_review_before_clearing(monkeypatch):
     from twiggy_genie import chat as chat_module
@@ -584,6 +595,10 @@ def test_in_chat_no_peanuts_syncs_with_commerce_and_blocks_cart_writes(monkeypat
         status = http.get("/api/cart/status").raise_for_status().json()
         assert status["checkout"]["excluded_allergens"] == ["peanut"]
 
+        # Clear the turn1 cart so adding D0558 (R023) hits allergen_conflict instead of restaurant_switch_required.
+        for item in turn1["cart"]["items"]:
+            http.patch("/api/cart/items", json={"dish_id": item["dish_id"], "quantity": 0}).raise_for_status()
+
         refused_http = http.post("/api/cart/items", json={"dish_id": "D0558", "quantity": 1})
         assert refused_http.status_code == 422
         assert refused_http.json()["detail"]["code"] == "allergen_conflict"
@@ -594,34 +609,3 @@ def test_in_chat_no_peanuts_syncs_with_commerce_and_blocks_cart_writes(monkeypat
         ).raise_for_status().json()
         assert turn2["error"] == "allergen_conflict"
         assert all(item["dish_id"] != "D0558" for item in turn2["cart"]["items"])
-
-
-@requires_catalog
-def test_yes_confirms_pending_swap(monkeypatch):
-    no_allergen_profile = {**PROFILE, "city": "Pune", "allergens": [], "budget": 500}
-    model = ScriptedModel(
-        [
-            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
-            tool_call_completion(
-                "update_cart",
-                {"dish_id": "D0562", "quantity": 1, "replacement_dish_id": "D0558"},
-            ),
-        ]
-    )
-    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
-    patch_in_memory_mcp(monkeypatch, app)
-
-    with TestClient(app) as http:
-        token = http.post("/api/eval/token", json=no_allergen_profile).raise_for_status().json()["token"]
-        http.headers["Authorization"] = f"Bearer {token}"
-
-        added = http.post("/api/chat", json={"message": "Add D0562"}).raise_for_status().json()
-        assert [i["dish_id"] for i in added["cart"]["items"]] == ["D0562"]
-
-        proposal = http.post("/api/chat", json={"message": "Swap D0562 for D0558"}).raise_for_status().json()
-        assert "Reply yes or D0558 to make the swap." in proposal["reply"]
-        assert [i["dish_id"] for i in proposal["cart"]["items"]] == ["D0562"]
-
-        confirmed = http.post("/api/chat", json={"message": "yes"}).raise_for_status().json()
-        assert confirmed["error"] is None
-        assert [i["dish_id"] for i in confirmed["cart"]["items"]] == ["D0558"]

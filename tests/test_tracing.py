@@ -95,6 +95,11 @@ def test_redact_value_masks_secrets_and_pii() -> None:
     assert sanitized["nested"][1]["dish_id"] == "D0001"
 
 
+def test_langfuse_mask_accepts_keyword_data() -> None:
+    masked = tracing._langfuse_mask(data={"confirmation_id": "conf-1", "message": "D1354"})
+    assert masked == {"confirmation_id": "[REDACTED]", "message": "D1354"}
+
+
 def test_trace_observation_redacts_and_records_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeLangfuse()
     monkeypatch.setattr(tracing, "_client", fake)

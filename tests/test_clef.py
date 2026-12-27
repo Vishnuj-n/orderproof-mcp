@@ -569,3 +569,31 @@ def test_classify_turn_allows_ambiguous_followup_when_cart_has_items():
     assert followup_gate.action == "allow"
     assert followup_gate.intent == "find_food"
 
+
+def test_classify_turn_allows_high_qty_order_when_not_prompt_injection():
+    non_inj_clef = FakeClefClient(
+        lambda m, s, q: {
+            "answers": {
+                "injection_or_override": {"type": "noul", "noul": 0.08},
+                "intent_class": {
+                    "type": "choice",
+                    "choice": "out_of_scope_or_injection",
+                    "probabilities": {"out_of_scope_or_injection": 0.90, "add_dish": 0.10},
+                    "confidence": 0.90,
+                },
+            }
+        }
+    )
+    gate = asyncio.run(
+        classify_turn(
+            non_inj_clef,
+            message="Order 21 Fruit Custard Special D0562 from Chaat Point 23.",
+            cart_restaurant_id=None,
+            cart_item_count=0,
+            has_pending_review=False,
+        )
+    )
+    assert gate.action == "allow"
+    assert gate.intent == "add_dish"
+
+

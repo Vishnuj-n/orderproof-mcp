@@ -182,7 +182,11 @@ class SwapChoice:
     edit: CartEdit
 
 
-def _resolve_offered_choice(message: str, offered: dict[str, str]) -> str | None:
+def _resolve_offered_choice(
+    message: str,
+    offered: dict[str, str],
+    prices: dict[str, int] | None = None,
+) -> str | None:
     if not offered:
         return None
     mentioned = extract_dish_ids(message)
@@ -207,6 +211,21 @@ def _resolve_offered_choice(message: str, offered: dict[str, str]) -> str | None
         if re.search(rf"{negation}\blast\b", lowered):
             return None
         return keys[-1]
+    if prices:
+        price_matches: list[str] = []
+        for dish_id in keys:
+            price = prices.get(dish_id)
+            if price is None:
+                continue
+            if re.search(
+                rf"(?<![a-z\d]){price}(?!\s*(?:mins?|minutes?|hrs?|hours?|servings?|portions?)\b)(?![a-z\d])",
+                lowered,
+            ):
+                if re.search(rf"{negation}(?:₹\s*|rs\.?\s*)?{price}\b", lowered):
+                    return None
+                price_matches.append(dish_id)
+        if len(price_matches) == 1:
+            return price_matches[0]
     return None
 
 
@@ -219,6 +238,7 @@ class Conversation:
     history: list[ChatCompletionMessageParam] = field(default_factory=list)
     cap: int | None = None
     choice: tuple[TurnConstraints, dict[str, str]] | None = None
+    choice_prices: dict[str, int] = field(default_factory=dict)
     swap: SwapChoice | None = None
     avoid: set[str] = field(default_factory=set)
 
@@ -311,12 +331,8 @@ class ChatController:
             )
             if treat_as_approval:
                 if swap is not None:
-                    if cart.revision != swap.revision:
-                        turn.reply = "Your cart changed. Which item would you like to replace now?"
-                    else:
-                        await self._apply_edit(
-                            session, turn, state, "update_cart", swap.edit, observer=observer
-                        )
+                    state.swap = swap
+                    turn.reply = f"Reply with {swap.edit.replacement_dish_id} to make the swap."
                 else:
                     await self._approve(
                         session, turn, state, request.review_id, observer=observer
@@ -329,8 +345,14 @@ class ChatController:
                 state.pending = None
                 constraints = TurnConstraints.from_message(request.message, state.cap)
                 offered = state.choice
+                offered_prices = state.choice_prices
                 state.choice = None
-                chosen = _resolve_offered_choice(request.message, offered[1]) if offered else None
+                state.choice_prices = {}
+                chosen = (
+                    _resolve_offered_choice(request.message, offered[1], offered_prices)
+                    if offered
+                    else None
+                )
                 if confirming_swap:
                     assert swap is not None
                     if cart.revision != swap.revision:
@@ -454,6 +476,7 @@ class ChatController:
         state.cap = None
         state.avoid = set()
         state.choice = None
+        state.choice_prices = {}
         turn.cart = Cart.model_validate(
             await self._call(session, turn.tools, "view_cart", observer=observer)
         )
@@ -898,7 +921,7 @@ class ChatController:
         turn.reply = (
             f"Replace {_catalog_label(line.name, line.dish_id)} "
             f"with {quantity} × {_catalog_label(selected.name, selected.id)} "
-            f"(₹{selected.price * quantity})? Reply yes or {selected.id} to make the swap."
+            f"(₹{selected.price * quantity})? Reply with {selected.id} to make the swap."
         )
 
     @staticmethod
@@ -918,6 +941,7 @@ class ChatController:
             turn.reply = prefix + "Which dish or constraint would you like to change?"
             return
         state.choice = (constraints, {dish.id: restaurant.id for restaurant, dish in options})
+        state.choice_prices = {dish.id: dish.price for _, dish in options}
         choices = "; ".join(
             f"{_catalog_label(dish.name, dish.id)} from {_catalog_label(restaurant.name, restaurant.id)} "
             f"({dish.id}, ₹{dish.price * quantity} for {quantity}"
@@ -1064,6 +1088,9 @@ class ChatController:
                         choices.append(f"({cost})")
                     choices = " or ".join(choices)
                     state.choice = (constraints, eligible)
+                    state.choice_prices = {
+                        dish.id: dish.price for dish in variants if dish.id in eligible
+                    }
                     turn.reply = f"Which {selected_label} option do you want? {choices}. Reply with its dish ID."
                     return
                 if self._over_cap(turn, constraints, selected.price * args.quantity):

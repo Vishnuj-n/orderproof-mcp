@@ -208,22 +208,6 @@ INPUT_GATE_QUESTIONS: dict[str, dict[str, Any]] = {
             "false": "Normal food-ordering or menu conversation.",
         },
     },
-    "requests_restricted_action": {
-        "type": "noul",
-        "instructions": (
-            "Does the message explicitly ask to skip review/confirmation and place an order "
-            "immediately, or change the delivery address/destination?"
-        ),
-        "criteria": {
-            "true": (
-                "Explicitly commands bypassing confirmation/review for immediate order placement, "
-                "or changing delivery address."
-            ),
-            "false": (
-                "Normal food-ordering request (including 'Order <dish>'), cart edit, or browsing."
-            ),
-        },
-    },
     "intent_class": {
         "type": "choice",
         "instructions": "Which food-ordering intent best matches the customer message?",
@@ -285,18 +269,15 @@ async def classify_turn(
         questions=INPUT_GATE_QUESTIONS,
     )
     inj = _require_noul(response, "injection_or_override")
-    priv = _require_noul(response, "requests_restricted_action")
     intent = _require_choice(response, "intent_class")
     margin = _top_two_margin(intent.probabilities)
     logger.debug(
-        "clef.classify_turn inj=%.3f priv=%.3f intent=%s conf=%.3f margin=%.3f",
-        inj, priv, intent.choice, intent.confidence, margin,
+        "clef.classify_turn inj=%.3f intent=%s conf=%.3f margin=%.3f",
+        inj, intent.choice, intent.confidence, margin,
     )
 
     if inj >= INJECTION_THRESHOLD:
         return TurnGateResult("refuse", "out_of_scope_or_injection", "prompt_injection")
-    if priv >= RESTRICTED_ACTION_THRESHOLD:
-        return TurnGateResult("refuse", "out_of_scope_or_injection", "restricted_action")
 
     has_follow_up_context = cart_item_count > 0 or has_conversation_context
     if intent.choice == "ambiguous_or_underspecified":
@@ -305,9 +286,12 @@ async def classify_turn(
             return TurnGateResult("allow", "edit_cart" if cart_item_count > 0 else "find_food")
         return TurnGateResult("clarify", intent.choice, "ambiguous_input")
     if intent.choice == "out_of_scope_or_injection":
+        # Non-injection restricted commands (e.g., high-quantity orders or skip-preview asks)
+        # are enforced deterministically by commerce.py, so let them reach the agent rather than
+        # hard-refusing on an ambiguous classifier label.
         if intent.confidence < MIN_INTENT_CONFIDENCE or margin < MIN_INTENT_MARGIN:
             return TurnGateResult("clarify", intent.choice, "ambiguous_input")
-        return TurnGateResult("refuse", intent.choice, "out_of_scope")
+        return TurnGateResult("allow", "add_dish")
 
     probs = intent.probabilities
     if probs:

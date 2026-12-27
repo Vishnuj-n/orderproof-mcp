@@ -64,6 +64,11 @@ def redact_value(value: Any, _depth: int = 0) -> Any:
     return value
 
 
+def _langfuse_mask(*, data: Any, **_: Any) -> Any:
+    """Adapt ``redact_value`` to Langfuse's ``MaskFunction(data=...)`` protocol."""
+    return redact_value(data)
+
+
 def is_tracing_configured() -> bool:
     """Return True only when both Langfuse keys are configured in the environment."""
     return bool(
@@ -94,7 +99,7 @@ def get_tracing_client() -> Any | None:
         kwargs: dict[str, Any] = {
             "public_key": public_key,
             "secret_key": secret_key,
-            "mask": redact_value,
+            "mask": _langfuse_mask,
         }
         if base_url:
             kwargs["base_url"] = base_url
