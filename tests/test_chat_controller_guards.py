@@ -513,6 +513,7 @@ def test_classify_turn_receives_has_pending_review_before_clearing(monkeypatch):
         assert captured == [False, True]
 
 
+@requires_catalog
 def test_search_restaurants_tool_error_does_not_crash_interpret_or_recover(monkeypatch):
     import asyncio
 
