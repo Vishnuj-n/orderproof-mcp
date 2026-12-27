@@ -11,6 +11,8 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import BaseModel, Field
 
+from twiggy_genie.tracing import trace_observation
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -158,12 +160,27 @@ class ClefClient:
         questions: dict[str, dict[str, Any]],
     ) -> ClefResponse:
         model_slug = model.removeprefix("@cf/cloudflare/")
-        resp = await self._http.post(
-            f"/{self._account_id}/ai/run/{model}",
-            json={"model": model_slug, "state": state, "questions": questions},
-        )
-        resp.raise_for_status()
-        return ClefResponse.from_payload(resp.json())
+        with trace_observation(
+            "clef-evaluate",
+            as_type="guardrail",
+            model=model_slug,
+            metadata={"model": model_slug, "question_keys": sorted(questions)},
+        ) as span:
+            resp = await self._http.post(
+                f"/{self._account_id}/ai/run/{model}",
+                json={"model": model_slug, "state": state, "questions": questions},
+            )
+            resp.raise_for_status()
+            parsed = ClefResponse.from_payload(resp.json())
+            span.update(
+                model=parsed.model or model_slug,
+                output={"outcome": "ok", "answer_keys": sorted(parsed.answers)},
+                usage_details={
+                    "input": parsed.usage.input_tokens,
+                    "output": parsed.usage.output_tokens,
+                },
+            )
+            return parsed
 
 
 @dataclass(frozen=True)

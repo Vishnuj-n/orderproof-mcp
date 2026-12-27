@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from twiggy_genie.catalog import RestaurantId, RestaurantSearch
 from twiggy_genie.commerce import CartAddition, CartEdit
 from twiggy_genie.llm import create_model_client
+from twiggy_genie.tracing import trace_observation
 
 MAX_MODEL_ROUNDS = 4
 
@@ -22,6 +23,7 @@ class ModelUsage(BaseModel):
     usage_responses: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
     error_status: int | None = None
 
 
@@ -106,25 +108,61 @@ class ModelRunner:
             if self._remaining is not None:
                 self._remaining -= 1
             usage.requests += 1
-            response = await client.chat.completions.create(
+            with trace_observation(
+                "model-step",
+                as_type="generation",
                 model=name,
-                messages=messages,
-                tools=[
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "description": TOOL_DESCRIPTIONS[tool_name],
-                            "parameters": schema.model_json_schema(),
-                        },
-                    }
-                    for tool_name, schema in TOOL_MODELS.items()
-                    if round_index < MAX_MODEL_ROUNDS - 1
-                    or tool_name not in {"search_restaurants", "get_menu"}
-                ],
-                parallel_tool_calls=False,
-                max_completion_tokens=350,
-            )
+                metadata={"round_index": round_index, "can_repair": can_repair},
+            ) as span:
+                try:
+                    response = await client.chat.completions.create(
+                        model=name,
+                        messages=messages,
+                        tools=[
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "description": TOOL_DESCRIPTIONS[tool_name],
+                                    "parameters": schema.model_json_schema(),
+                                },
+                            }
+                            for tool_name, schema in TOOL_MODELS.items()
+                        ],
+                        parallel_tool_calls=False,
+                        max_completion_tokens=350,
+                    )
+                except APIStatusError as error:
+                    span.update(
+                        level="ERROR",
+                        status_message=f"HTTP {error.status_code}",
+                        metadata={"round_index": round_index, "error_status": error.status_code},
+                    )
+                    raise
+                prompt_tokens = 0
+                completion_tokens = 0
+                cached_tokens = 0
+                if response.usage is not None:
+                    prompt_tokens = response.usage.prompt_tokens
+                    completion_tokens = response.usage.completion_tokens
+                    details = getattr(response.usage, "prompt_tokens_details", None)
+                    raw_cached = getattr(details, "cached_tokens", None) if details is not None else None
+                    if isinstance(raw_cached, int):
+                        cached_tokens = raw_cached
+                usage_details: dict[str, int] = {
+                    "input": prompt_tokens,
+                    "output": completion_tokens,
+                }
+                if cached_tokens > 0:
+                    usage_details["cache_read_input_tokens"] = cached_tokens
+                span.update(
+                    model=response.model or name,
+                    usage_details=usage_details if response.usage is not None else None,
+                    metadata={
+                        "round_index": round_index,
+                        "has_choices": bool(response.choices),
+                    },
+                )
         except APIStatusError as error:
             usage.error_status = error.status_code
             return ModelStep(
@@ -138,6 +176,7 @@ class ModelRunner:
             usage.usage_responses += 1
             usage.prompt_tokens += response.usage.prompt_tokens
             usage.completion_tokens += response.usage.completion_tokens
+            usage.cached_tokens += cached_tokens
         if not response.choices:
             return ModelStep(kind="error", error="model_empty_response")
         reply = response.choices[0].message

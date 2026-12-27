@@ -76,6 +76,7 @@ from twiggy_genie.evaluation import (
     EvaluationProfile,
     EvaluationToken,
 )
+from twiggy_genie.tracing import flush_tracing
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
 WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "dist"
@@ -454,6 +455,7 @@ def create_app(
             await chat_controller.close()
             if accounts is not None:
                 await accounts.close()
+            flush_tracing()
 
     app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
     app.router.routes.append(Route("/mcp", endpoint=mcp_app))
