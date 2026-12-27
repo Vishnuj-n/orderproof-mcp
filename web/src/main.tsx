@@ -471,22 +471,23 @@ function BudgetApproval({ settings, budget, disabled, onSave }: {
       <div className="accordion-body">
         <p className="budget-summary">
           Saved budget {money(budget)}.
-          {settings.approved_budget !== null && ` Approved up to ${money(settings.approved_budget)} for this order.`}
-          {settings.order_limit !== null && ` Order limit ${money(settings.order_limit)}.`}
+          {settings.approved_budget !== null && ` One-time override up to ${money(settings.approved_budget)}.`}
+          {settings.order_limit !== null && ` Hard cap ${money(settings.order_limit)}.`}
+          {' '}The lower amount applies.
         </p>
         <form className="form" onSubmit={save}>
           <div className="form-row">
             <label htmlFor="approved-budget">
-              Higher budget (₹)
+              One-time override (₹)
               <input id="approved-budget" name="approved_budget" type="number" min={budget + 1}
                 max={Number.MAX_SAFE_INTEGER} step={1} key={`budget-${settings.approved_budget}`}
-                defaultValue={settings.approved_budget ?? ''} disabled={disabled} placeholder="Optional" />
+                defaultValue={settings.approved_budget ?? ''} disabled={disabled} placeholder="This order only" />
             </label>
             <label htmlFor="order-limit">
-              Order limit (₹)
+              Hard cap (₹)
               <input id="order-limit" name="order_limit" type="number" min={0}
                 max={Number.MAX_SAFE_INTEGER} step={1} key={`limit-${settings.order_limit}`}
-                defaultValue={settings.order_limit ?? ''} disabled={disabled} placeholder="Optional" />
+                defaultValue={settings.order_limit ?? ''} disabled={disabled} placeholder="Strict max" />
             </label>
           </div>
           <button type="submit" className="secondary" disabled={disabled}>Apply budget</button>
