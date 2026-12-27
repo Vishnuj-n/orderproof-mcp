@@ -441,11 +441,21 @@ def create_app(
             async with accounts.customer_lock(customer.id):
                 return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
 
+        async def save_order_exclusions(
+            customer: EvaluationCustomer, excluded: set[str]
+        ) -> CheckoutSettings:
+            edit = CheckoutSettingsEdit(excluded_allergens=tuple(sorted(excluded)))
+            if accounts is None:
+                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
+            async with accounts.customer_lock(customer.id):
+                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
+
         limit_env = environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "").strip()
         chat_controller = chat or ChatController(
             environ.get("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1:8000/mcp"),
             int(limit_env) if limit_env else None,
             on_order_limit=save_order_limit,
+            on_order_exclusions=save_order_exclusions,
         )
         accounts = SupabaseAccounts.from_environment(supabase_transport)
         try:

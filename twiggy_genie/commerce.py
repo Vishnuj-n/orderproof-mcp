@@ -88,6 +88,7 @@ class CheckoutSettingsEdit(BaseModel):
     destination: NonBlank | None = None
     order_limit: OrderLimit | None = None
     approved_budget: OrderLimit | None = None
+    excluded_allergens: tuple[NonBlank, ...] | None = None
     expected_cart_revision: Annotated[int, Field(strict=True, ge=0)] | None = None
 
     @field_validator("destination")
@@ -104,6 +105,7 @@ class CheckoutSettings(BaseModel):
     destination: str
     order_limit: int | None = None
     approved_budget: int | None = None
+    excluded_allergens: tuple[str, ...] = ()
 
     def budget_for(self, customer: EvaluationCustomer) -> int:
         return max(customer.profile.budget, self.approved_budget or 0)
@@ -280,7 +282,14 @@ class Commerce:
             limit = min(limit, settings.order_limit)
         if filters.quantity is not None:
             limit = (limit - subtotal) // filters.quantity
-        return search_menus(self._menus, customer, filters, settings.destination, budget_limit=limit)
+        return search_menus(
+            self._menus,
+            customer,
+            filters,
+            settings.destination,
+            budget_limit=limit,
+            extra_allergens=settings.excluded_allergens,
+        )
 
     def view_cart(self, customer: EvaluationCustomer) -> Cart:
         with self._state(customer.id) as state:
@@ -314,7 +323,10 @@ class Commerce:
             items = {item.dish_id: item for item in cart.items}
             current = items.get(addition.dish_id)
             quantity = addition.quantity + (current.quantity if current else 0)
-            item, restaurant_id = self._eligible_item(customer, cart, addition.dish_id, quantity)
+            settings = self._current_checkout(customer, state).settings
+            item, restaurant_id = self._eligible_item(
+                customer, cart, settings, addition.dish_id, quantity
+            )
             items[item.dish_id] = item
             return self._save(customer, state, items, restaurant_id)
 
@@ -336,7 +348,10 @@ class Commerce:
                     del items[edit.dish_id]
                     if dish_id in items:
                         quantity += items[dish_id].quantity
-                item, restaurant_id = self._eligible_item(customer, cart, dish_id, quantity)
+                settings = self._current_checkout(customer, state).settings
+                item, restaurant_id = self._eligible_item(
+                    customer, cart, settings, dish_id, quantity
+                )
                 items[dish_id] = item
             return self._save(customer, state, items, restaurant_id)
 
@@ -350,6 +365,10 @@ class Commerce:
             changes = edit.model_dump(exclude_unset=True, exclude={"expected_cart_revision"})
             if edit.approved_budget is not None and edit.approved_budget <= customer.profile.budget:
                 raise CartError("invalid_budget_approval", "Enter an amount above your saved budget.")
+            if "excluded_allergens" in changes and changes["excluded_allergens"] is not None:
+                changes["excluded_allergens"] = tuple(
+                    sorted({canonical_allergen(tag) for tag in changes["excluded_allergens"]})
+                )
             settings = current.settings.model_copy(update=changes)
             overridden = current.destination_overridden
             if "destination" in changes:
@@ -359,6 +378,14 @@ class Commerce:
                     settings, current.revision + 1, overridden,
                     customer.profile if settings.approved_budget is not None else None,
                 )
+                if settings.excluded_allergens != current.settings.excluded_allergens and state.cart.items:
+                    new_checks = self._passed_checks(
+                        customer, settings, state.cart.items, state.cart.subtotal
+                    )
+                    if new_checks != state.cart.passed_checks:
+                        state.cart = state.cart.model_copy(
+                            update={"passed_checks": new_checks, "revision": state.cart.revision + 1}
+                        )
             return settings
 
     def preview_order(self, customer: EvaluationCustomer) -> OrderPreview:
@@ -417,7 +444,14 @@ class Commerce:
                 state.orders[order.order_id] = Delivery(order, self._delivery_clock())
                 state.cart = Cart(revision=cart.revision + 1)
                 if checkout.settings.approved_budget is not None:
-                    state.checkout = checkout.clear_budget_approval()
+                    checkout = checkout.clear_budget_approval()
+                if checkout.settings.excluded_allergens:
+                    checkout = replace(
+                        checkout,
+                        settings=checkout.settings.model_copy(update={"excluded_allergens": ()}),
+                        revision=checkout.revision + 1,
+                    )
+                state.checkout = checkout
                 confirmation.state = "used"
                 return Placement(result=order)
         raise stale_refusal
@@ -491,7 +525,7 @@ class Commerce:
         prep_minutes = 0
         for item in cart.items:
             dish, restaurant = self._find_dish(item.dish_id, (menu,))
-            items.append(self._checked_item(customer, restaurant, dish, item.quantity))
+            items.append(self._checked_item(customer, settings, restaurant, dish, item.quantity))
             prep_minutes = max(prep_minutes, dish.prep_minutes)
         travel = menu.restaurant.delivery_travel_minutes(
             customer.coordinates_for(settings.destination)
@@ -516,7 +550,12 @@ class Commerce:
             raise CartError("budget_exceeded", BUDGET_EXCEEDED_MESSAGE)
 
     def _eligible_item(
-        self, customer: EvaluationCustomer, cart: Cart, dish_id: str, quantity: int
+        self,
+        customer: EvaluationCustomer,
+        cart: Cart,
+        settings: CheckoutSettings,
+        dish_id: str,
+        quantity: int,
     ) -> tuple[CartItem, RestaurantId]:
         dish, restaurant = self._find_dish(dish_id, self._menus.values())
         if cart.restaurant_id is not None and cart.restaurant_id != restaurant.id:
@@ -524,7 +563,7 @@ class Commerce:
                 "restaurant_switch_required",
                 "Review and remove the existing cart items before switching restaurants.",
             )
-        return self._checked_item(customer, restaurant, dish, quantity), restaurant.id
+        return self._checked_item(customer, settings, restaurant, dish, quantity), restaurant.id
 
     @staticmethod
     def _find_dish(dish_id: str, menus: Iterable[Menu]) -> tuple[Dish, Restaurant]:
@@ -560,10 +599,29 @@ class Commerce:
         return None
 
     @staticmethod
+    def _effective_allergens(
+        customer: EvaluationCustomer, settings: CheckoutSettings
+    ) -> set[str]:
+        return {
+            canonical_allergen(tag)
+            for tag in (*customer.profile.allergens, *settings.excluded_allergens)
+        }
+
+    @classmethod
     def _checked_item(
-        customer: EvaluationCustomer, restaurant: Restaurant, dish: Dish, quantity: int
+        cls,
+        customer: EvaluationCustomer,
+        settings: CheckoutSettings,
+        restaurant: Restaurant,
+        dish: Dish,
+        quantity: int,
     ) -> CartItem:
-        refusal = evaluate_dish_eligibility(customer.profile, restaurant, dish).first_refusal
+        refusal = evaluate_dish_eligibility(
+            customer.profile,
+            restaurant,
+            dish,
+            canonical_allergens=cls._effective_allergens(customer, settings),
+        ).first_refusal
         if refusal is not None:
             raise CartError(*refusal)
         return CartItem(dish_id=dish.id, name=dish.name, unit_price=dish.price, quantity=quantity)
@@ -583,7 +641,7 @@ class Commerce:
         diet_ok = True
         allergen_ok = True
         open_ok = True
-        allergens = {canonical_allergen(allergen) for allergen in customer.profile.allergens}
+        allergens = self._effective_allergens(customer, settings)
         for item in item_list:
             try:
                 dish, restaurant = self._find_dish(item.dish_id, self._menus.values())

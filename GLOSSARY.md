@@ -8,6 +8,10 @@ Genie helps a customer choose dishes and review a food delivery before placing a
 A customer's diet or declared allergen that rules out a dish, even when the customer requests it by name.
 _Avoid_: Preference
 
+**Order exclusion**:
+An allergen the customer asks to avoid for this particular **Order**, even if it is not saved as a **Dietary restriction**. It applies until the **Order** is placed.
+_Avoid_: Dietary restriction
+
 **Cart**:
 The dishes and quantities a customer is currently considering.
 _Avoid_: Pending order

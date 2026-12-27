@@ -544,3 +544,84 @@ def test_search_restaurants_tool_error_does_not_crash_interpret_or_recover(monke
     )
     assert turn_interpret["error"] is None
     assert turn_interpret["reply"] == "Search is temporarily unavailable."
+
+
+@requires_catalog
+def test_in_chat_no_peanuts_syncs_with_commerce_and_blocks_cart_writes(monkeypatch):
+    from twiggy_genie.catalog import load_menus
+    from tests.helpers import DEFAULT_CATALOG_DIR
+
+    menus = load_menus(DEFAULT_CATALOG_DIR)
+    dishes_by_id = {d.id: d for m in menus.values() for d in m.dishes}
+    no_allergen_profile = {**PROFILE, "diet": "nonveg", "allergens": [], "budget": 500}
+
+    model = ScriptedModel(
+        [
+            tool_call_completion("search_restaurants", {"min_spice_level": 3, "max_price": 300}),
+            # Explicit follow-up attempting to add a known peanut dish (D0558: Peanut Chikki, R023)
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0558", "quantity": 1}),
+        ]
+    )
+    monkeypatch.setenv("TWIGGY_INTERNAL_MCP_URL", "http://127.0.0.1/mcp")
+    monkeypatch.setattr("twiggy_genie.chat.create_model_client", lambda: (model, "fake"))
+    app = create_app()
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=no_allergen_profile).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+
+        turn1 = http.post(
+            "/api/chat",
+            json={"message": "Order something spicy under ₹300, no peanuts"},
+        ).raise_for_status().json()
+        assert turn1["error"] is None
+        assert turn1["cart"]["items"]
+        for item in turn1["cart"]["items"]:
+            dish = dishes_by_id[item["dish_id"]]
+            assert "peanut" not in {a.casefold() for a in dish.allergens}
+
+        status = http.get("/api/cart/status").raise_for_status().json()
+        assert status["checkout"]["excluded_allergens"] == ["peanut"]
+
+        refused_http = http.post("/api/cart/items", json={"dish_id": "D0558", "quantity": 1})
+        assert refused_http.status_code == 422
+        assert refused_http.json()["detail"]["code"] == "allergen_conflict"
+
+        turn2 = http.post(
+            "/api/chat",
+            json={"message": "Add D0558"},
+        ).raise_for_status().json()
+        assert turn2["error"] == "allergen_conflict"
+        assert all(item["dish_id"] != "D0558" for item in turn2["cart"]["items"])
+
+
+@requires_catalog
+def test_yes_confirms_pending_swap(monkeypatch):
+    no_allergen_profile = {**PROFILE, "city": "Pune", "allergens": [], "budget": 500}
+    model = ScriptedModel(
+        [
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            tool_call_completion(
+                "update_cart",
+                {"dish_id": "D0562", "quantity": 1, "replacement_dish_id": "D0558"},
+            ),
+        ]
+    )
+    app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=no_allergen_profile).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+
+        added = http.post("/api/chat", json={"message": "Add D0562"}).raise_for_status().json()
+        assert [i["dish_id"] for i in added["cart"]["items"]] == ["D0562"]
+
+        proposal = http.post("/api/chat", json={"message": "Swap D0562 for D0558"}).raise_for_status().json()
+        assert "Reply yes or D0558 to make the swap." in proposal["reply"]
+        assert [i["dish_id"] for i in proposal["cart"]["items"]] == ["D0562"]
+
+        confirmed = http.post("/api/chat", json={"message": "yes"}).raise_for_status().json()
+        assert confirmed["error"] is None
+        assert [i["dish_id"] for i in confirmed["cart"]["items"]] == ["D0558"]

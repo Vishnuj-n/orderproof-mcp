@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -205,10 +206,11 @@ def search_menus(
     destination: str,
     *,
     budget_limit: int,
+    extra_allergens: Iterable[str] = (),
 ) -> SearchResults:
     city = customer.profile.city
     coordinates = customer.coordinates_for(destination)
-    allergens = {canonical_allergen(tag) for tag in customer.profile.allergens}
+    allergens = {canonical_allergen(tag) for tag in (*customer.profile.allergens, *extra_allergens)}
     query = _category_words(filters.query or "")
     cuisine = _category_words(filters.cuisine or "")
     max_price = budget_limit

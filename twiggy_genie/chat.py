@@ -25,6 +25,7 @@ from twiggy_genie.catalog import (
     RestaurantSearch,
     SearchResults,
 )
+from twiggy_genie.domain import canonical_allergen
 from twiggy_genie.chat_catalog import (
     _catalog_label,
     _model_catalog,
@@ -115,6 +116,13 @@ in checkout settings and retry the edit. The application handles approval and or
 that an order was placed or try to change the delivery destination. Use preview_order when the
 customer asks to review an unchanged cart. Call one tool per round. Keep questions concise."""
 EMPTY_CART_QUESTION = "Which dish would you like to add?"
+AVOID_ALLERGEN = re.compile(
+    r"\b(?:no|without|allergic to)\s+"
+    r"(peanuts?|groundnuts?|mungfali|moongfali|singdana|shengdana|"
+    r"tree[\s_]+nuts?|nuts?|dairy|milk|lactose|gluten|wheat|soya|soybeans?|soy|"
+    r"eggs?|shellfish|crustaceans?)\b",
+    re.IGNORECASE,
+)
 REFUSAL_EXPLANATIONS = {
     "allergen_conflict": "A dish conflicts with your listed allergens.",
     "diet_conflict": "A dish conflicts with your saved diet.",
@@ -212,6 +220,7 @@ class Conversation:
     cap: int | None = None
     choice: tuple[TurnConstraints, dict[str, str]] | None = None
     swap: SwapChoice | None = None
+    avoid: set[str] = field(default_factory=set)
 
 
 class ChatController:
@@ -221,10 +230,12 @@ class ChatController:
         request_limit: int | None = None,
         model_factory=None,
         on_order_limit: Callable[[EvaluationCustomer, int], Awaitable[object]] | None = None,
+        on_order_exclusions: Callable[[EvaluationCustomer, set[str]], Awaitable[object]] | None = None,
         clef_client: ClefEvaluator | None = None,
     ):
         self._mcp_url = mcp_url
         self._on_order_limit = on_order_limit
+        self._on_order_exclusions = on_order_exclusions
         self._model = ModelRunner(request_limit, model_factory or create_model_client)
         self._clef: ClefEvaluator | None = (
             clef_client if clef_client is not None else ClefClient.from_environment()
@@ -277,6 +288,7 @@ class ChatController:
     ) -> ChatTurn:
         state = self._conversations.setdefault(customer.id, Conversation())
         async with state.lock, connect_mcp(self._mcp_url, token) as session:
+            await self._persist_exclusions(customer, state, request.message)
             trace: list[ToolTrace] = []
             cart = Cart.model_validate(
                 await self._call(session, trace, "view_cart", observer=observer)
@@ -299,8 +311,12 @@ class ChatController:
             )
             if treat_as_approval:
                 if swap is not None:
-                    state.swap = swap
-                    turn.reply = f"Reply with {swap.edit.replacement_dish_id} to make the swap."
+                    if cart.revision != swap.revision:
+                        turn.reply = "Your cart changed. Which item would you like to replace now?"
+                    else:
+                        await self._apply_edit(
+                            session, turn, state, "update_cart", swap.edit, observer=observer
+                        )
                 else:
                     await self._approve(
                         session, turn, state, request.review_id, observer=observer
@@ -393,6 +409,16 @@ class ChatController:
         if self._on_order_limit is not None and cap is not None and cap != previous_cap:
             await self._on_order_limit(customer, cap)
 
+    async def _persist_exclusions(
+        self, customer: EvaluationCustomer, state: Conversation, message: str
+    ) -> None:
+        found = {canonical_allergen(m) for m in AVOID_ALLERGEN.findall(message)}
+        if not found or found <= state.avoid:
+            return
+        state.avoid |= found
+        if self._on_order_exclusions is not None:
+            await self._on_order_exclusions(customer, set(state.avoid))
+
     async def _approve(
         self,
         session: ClientSession,
@@ -426,6 +452,7 @@ class ChatController:
             return
         turn.order = placement
         state.cap = None
+        state.avoid = set()
         state.choice = None
         turn.cart = Cart.model_validate(
             await self._call(session, turn.tools, "view_cart", observer=observer)
@@ -871,7 +898,7 @@ class ChatController:
         turn.reply = (
             f"Replace {_catalog_label(line.name, line.dish_id)} "
             f"with {quantity} × {_catalog_label(selected.name, selected.id)} "
-            f"(₹{selected.price * quantity})? Reply with {selected.id} to make the swap."
+            f"(₹{selected.price * quantity})? Reply yes or {selected.id} to make the swap."
         )
 
     @staticmethod
