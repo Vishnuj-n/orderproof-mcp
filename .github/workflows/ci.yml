@@ -35,3 +35,25 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -q
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
+      - name: Typecheck web
+        run: npm run typecheck --prefix web
+
+      - name: Build web
+        run: npm run build --prefix web
