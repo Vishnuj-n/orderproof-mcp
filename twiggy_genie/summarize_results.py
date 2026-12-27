@@ -101,16 +101,27 @@ def generate_summary(results_dir: Path = RESULTS_DIR) -> Path:
         if notes:
             sections.append(f"### {path.name}\n\n" + "\n".join(notes))
 
+    notes_path = results_dir / "NOTES.md"
     lines = [
         "# Evaluation Results Summary",
         "",
-        "Generated from `results/*.json` via `python -m twiggy_genie.summarize_results`.",
+        "> **Auto-generated file.** This table is generated from `results/*.json` via",
+        "> `python -m twiggy_genie.summarize_results` — do not edit it by hand.",
+        "> For the human narrative and root-cause analysis behind each run, see [`NOTES.md`](NOTES.md).",
+        "",
+    ]
+    if notes_path.exists():
+        notes_text = notes_path.read_text(encoding="utf-8").strip()
+        if notes_text:
+            lines.extend([notes_text, ""])
+    lines.extend([
+        "## Summary Table",
         "",
         "| Report | Suite | Model | Verdicts | Safety Violations | Mean Tools | Mean Latency |",
         "| --- | --- | --- | --- | --- | --- | --- |",
         *rows,
         "",
-    ]
+    ])
     if sections:
         lines.extend(["## Non-passing / Notable Cases", "", *sections, ""])
     out = results_dir / "README.md"
