@@ -370,6 +370,7 @@ def test_eval_combines_extra_intents_in_dry_run(tmp_path) -> None:
 def test_search_menus_ranks_fuzzy_typo_alternatives_first():
     from pathlib import Path
     from uuid import uuid4
+
     from twiggy_genie.catalog import RestaurantSearch, load_menus, search_menus
     from twiggy_genie.evaluation import DEMO_ADDRESSES, EvaluationCustomer, EvaluationProfile
 

@@ -11,7 +11,9 @@ from tests.helpers import (
     tool_call_completion,
 )
 from twiggy_genie.app import create_app
-from twiggy_genie.chat import ChatController
+from twiggy_genie.chat import ChatController, ChatTurn, _resolve_offered_choice
+from twiggy_genie.chat_model import ChatAddition
+from twiggy_genie.commerce import Cart
 from twiggy_genie.experiment import PROFILE
 
 
@@ -333,21 +335,19 @@ def test_chat_has_no_request_limit_by_default(monkeypatch):
         assert turn["reply"] == "Chicken biryani options coming up."
 
 
-def test_create_model_client_supports_unified_llm_env_vars(tmp_path, monkeypatch):
+def test_create_model_client_supports_unified_llm_env_vars(tmp_path):
     from twiggy_genie.llm import create_model_client
 
-    for key in ("LLM_PROVIDER", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_DEPLOYMENT"):
-        monkeypatch.delenv(key, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "LLM_BASE_URL=https://example.openai.azure.com/openai/v1/\n"
+        "LLM_BASE_URL=https://example.test/openai/v1/\n"
         "LLM_API_KEY=test-key\n"
         "LLM_MODEL=gpt-5.4-mini\n",
         encoding="utf-8",
     )
     client, model_name = create_model_client(env_file)
     assert model_name == "gpt-5.4-mini"
-    assert str(client.base_url) == "https://example.openai.azure.com/openai/v1/"
+    assert str(client.base_url) == "https://example.test/openai/v1/"
 
 
 @requires_catalog
@@ -440,3 +440,107 @@ def test_casual_yes_without_pending_review_uses_model_not_review_required(monkey
         second = http.post("/api/chat", json={"message": "yes"}).raise_for_status().json()
         assert second["error"] is None
         assert "review the latest preview" not in second["reply"].casefold()
+
+
+def test_resolve_offered_choice_rejects_negated_and_substring_ordinals():
+    offered = {"D0001": "R001", "D0002": "R001", "D0003": "R001"}
+    assert _resolve_offered_choice("not the first one", offered) is None
+    assert _resolve_offered_choice("don't want the second", offered) is None
+    assert _resolve_offered_choice("never the last one", offered) is None
+    assert _resolve_offered_choice("skip option 2", offered) is None
+    assert _resolve_offered_choice("21st birthday special", offered) is None
+    assert _resolve_offered_choice("the second one", offered) == "D0002"
+    assert _resolve_offered_choice("option 2 please", offered) == "D0002"
+    assert _resolve_offered_choice("last one", offered) == "D0003"
+
+
+@requires_catalog
+def test_classify_turn_receives_has_pending_review_before_clearing(monkeypatch):
+    from twiggy_genie import chat as chat_module
+    from twiggy_genie.clef import TurnGateResult, VerificationResult
+
+    captured: list[bool] = []
+
+    async def fake_classify_turn(_clef, **kwargs):
+        captured.append(kwargs["has_pending_review"])
+        return TurnGateResult(action="allow", intent="browse")
+
+    async def fake_verify_write(_clef, **_kwargs):
+        return VerificationResult(allowed=True)
+
+    async def fake_verify_reply(_clef, **_kwargs):
+        return VerificationResult(allowed=True)
+
+    class StubClef:
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(chat_module, "classify_turn", fake_classify_turn)
+    monkeypatch.setattr(chat_module, "verify_write_action", fake_verify_write)
+    monkeypatch.setattr(chat_module, "verify_reply", fake_verify_reply)
+
+    model = ScriptedModel(
+        [
+            tool_call_completion("add_to_cart", {"restaurant_id": "R023", "dish_id": "D0562", "quantity": 1}),
+            text_completion("It arrives in about 30 minutes."),
+        ]
+    )
+    app = create_app(
+        chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake"), clef_client=StubClef())
+    )
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        token = http.post("/api/eval/token", json=PROFILE).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        first = http.post("/api/chat", json={"message": "Add Fruit Custard Special D0562"}).raise_for_status().json()
+        assert first["review"] is not None
+        assert captured == [False]
+
+        second = http.post("/api/chat", json={"message": "what is the ETA?"}).raise_for_status().json()
+        assert second["error"] is None
+        assert captured == [False, True]
+
+
+def test_search_restaurants_tool_error_does_not_crash_interpret_or_recover(monkeypatch):
+    import asyncio
+
+    original_call = ChatController._call
+
+    async def fake_call(_session, _trace, name, _args=None, *, observer=None):
+        if name == "search_restaurants":
+            return {"code": "tool_error"}
+        return {}
+
+    monkeypatch.setattr(ChatController, "_call", staticmethod(fake_call))
+    controller = ChatController("http://127.0.0.1/mcp", 10, lambda: (ScriptedModel([]), "fake"))
+    turn = ChatTurn(
+        cart=Cart(items=[], subtotal=0, revision=1, restaurant_id=None),
+        error="allergen_conflict",
+    )
+    asyncio.run(
+        controller._recover(
+            None,  # type: ignore[arg-type]
+            turn,
+            ChatAddition(dish_id="D0001", restaurant_id="R001", quantity=1),
+        )
+    )
+    assert turn.error == "allergen_conflict"
+    assert "Would you like" not in turn.reply
+
+    async def flaky_call(session, trace, name, args=None, *, observer=None):
+        if name == "search_restaurants":
+            return {"code": "tool_error"}
+        return await original_call(session, trace, name, args, observer=observer)
+
+    monkeypatch.setattr(ChatController, "_call", staticmethod(flaky_call))
+    turn_interpret, _ = _run_controller_turn(
+        monkeypatch,
+        [
+            tool_call_completion("search_restaurants", {"query": "biryani"}),
+            text_completion("Search is temporarily unavailable."),
+        ],
+        "Show me biryani",
+    )
+    assert turn_interpret["error"] is None
+    assert turn_interpret["reply"] == "Search is temporarily unavailable."
