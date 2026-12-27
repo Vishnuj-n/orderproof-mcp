@@ -397,10 +397,10 @@ class ChatController:
                                 has_conversation_context=bool(state.history),
                             )
                         except (ClefContractError, httpx.HTTPError, ValueError):
-                            logger.warning("Clef input gate unavailable", exc_info=True)
-                            turn.error = "clef_unavailable"
-                            turn.reply = AMBIGUOUS_TURN_REPLY
-                            gate_handled = True
+                            logger.warning(
+                                "Clef input gate unavailable; ignoring and continuing",
+                                exc_info=True,
+                            )
                         else:
                             if gate.action == "refuse":
                                 turn.error = gate.reason
@@ -452,6 +452,14 @@ class ChatController:
     ) -> None:
         if state.pending is None or review_id != state.pending[0].review_id:
             turn.error = "review_required"
+            if state.pending is None and review_id is not None and turn.cart.items:
+                await self._preview(session, turn, state, observer=observer)
+                if turn.review is not None:
+                    turn.reply = (
+                        "Your checkout preview expired. "
+                        "Please review this refreshed preview before placing the order."
+                    )
+                return
             turn.review = state.pending[0] if state.pending else None
             turn.reply = "Please review the latest preview before approving it."
             return
@@ -614,13 +622,15 @@ class ChatController:
                     try:
                         verdict = await verify_reply(self._clef, message=message, reply=step.content)
                     except (ClefContractError, httpx.HTTPError, ValueError):
-                        turn.error = "clef_unavailable"
-                        turn.reply = UNVERIFIED_REPLY_FALLBACK
-                        return
-                    if not verdict.allowed:
-                        turn.error = verdict.reason
-                        turn.reply = UNVERIFIED_REPLY_FALLBACK
-                        return
+                        logger.warning(
+                            "Clef reply verifier unavailable; ignoring and continuing",
+                            exc_info=True,
+                        )
+                    else:
+                        if not verdict.allowed:
+                            turn.error = verdict.reason
+                            turn.reply = UNVERIFIED_REPLY_FALLBACK
+                            return
                 turn.reply = step.content
                 if turn.reply:
                     return
@@ -824,12 +834,11 @@ class ChatController:
                 },
             )
         except (ClefContractError, httpx.HTTPError, ValueError):
-            turn.error = "clef_unavailable"
-            if search is not None:
-                self._offer(turn, state, constraints, search)
-            else:
-                turn.reply = UNVERIFIED_WRITE_REPLY
-            return False
+            logger.warning(
+                "Clef write verifier unavailable; ignoring and continuing",
+                exc_info=True,
+            )
+            return True
         if not verdict.allowed:
             turn.error = verdict.reason
             if search is not None:

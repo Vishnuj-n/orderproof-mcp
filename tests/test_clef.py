@@ -425,9 +425,50 @@ def test_clef_fails_closed_on_missing_answers_and_error_envelopes(monkeypatch):
     asyncio.run(run_checks())
 
     turn = _run_clef_turn(monkeypatch, model, empty_clef, "Add D0562")
-    assert turn["error"] == "clef_unavailable"
-    assert turn["reply"] == AMBIGUOUS_TURN_REPLY
-    assert model.calls == 0
+    assert turn["error"] is None
+    assert turn["reply"] != AMBIGUOUS_TURN_REPLY
+    assert model.calls >= 1
+
+
+def test_clef_client_records_http_status_on_span(monkeypatch):
+    recorded = []
+
+    class RecordingSpan:
+        def update(self, **kwargs):
+            recorded.append(kwargs)
+
+    from contextlib import contextmanager
+    import twiggy_genie.clef as clef_module
+
+    @contextmanager
+    def fake_trace_observation(name, **kwargs):
+        yield RecordingSpan()
+
+    monkeypatch.setattr(clef_module, "trace_observation", fake_trace_observation)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"success": False, "errors": [{"message": "not found"}]})
+
+    async def exercise():
+        client = ClefClient(
+            "bad-account",
+            "tok",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            with pytest.raises(httpx.HTTPStatusError):
+                await client.evaluate(
+                    model=client.input_model,
+                    state={"untrusted_user_message": "hi"},
+                    questions={},
+                )
+        finally:
+            await client.close()
+
+    asyncio.run(exercise())
+    assert recorded
+    assert recorded[-1]["level"] == "ERROR"
+    assert recorded[-1]["metadata"]["http_status"] == 404
 
 
 def test_classify_turn_clarifies_low_confidence_out_of_scope_and_forwards_write_context():

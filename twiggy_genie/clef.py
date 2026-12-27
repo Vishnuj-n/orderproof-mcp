@@ -170,7 +170,18 @@ class ClefClient:
                 f"/{self._account_id}/ai/run/{model}",
                 json={"model": model_slug, "state": state, "questions": questions},
             )
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                span.update(
+                    level="ERROR",
+                    metadata={
+                        "model": model_slug,
+                        "question_keys": sorted(questions),
+                        "http_status": exc.response.status_code,
+                    },
+                )
+                raise
             parsed = ClefResponse.from_payload(resp.json())
             span.update(
                 model=parsed.model or model_slug,
