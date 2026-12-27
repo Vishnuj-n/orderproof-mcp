@@ -6,7 +6,7 @@ Twiggy Genie serves the organizer's 120 restaurants and 3,000 dishes and support
 
 Twiggy Genie is a FastAPI + React food-ordering service over the 120-restaurant, 3,000-dish dataset with a Streamable HTTP MCP server (`/mcp`, 9 tools) and shared Commerce API (`/api/*`).
 All dietary, allergen, spending-limit, single-restaurant, >₹2,000 second-approval, and preview-bound checkout rules are enforced deterministically in server code, with untrusted catalog text sanitized before reaching the LLM.
-It supports isolated `POST /api/eval/token` evaluation identities, Supabase Auth + PostgreSQL persistence, Hinglish multi-turn cart edits, and reproducible experiment and 25+ intent evaluation harnesses.
+Next, we would persist chat sessions and pending approvals in PostgreSQL across restarts, add budget-counted retries with a fallback model, and resolve the remaining `needs_review` cases in the 25+ intent harness.
 
 ## Feature status matrix
 
