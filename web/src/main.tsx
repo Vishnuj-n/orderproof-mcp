@@ -173,7 +173,7 @@ function Ordering({ client, profile, onProfile }: {
   const [cart, setCart] = useState<Cart | null>(null)
   const [checkout, setCheckout] = useState<Omit<CartStatus, 'cart'> | null>(null)
   const [review, setReview] = useState<Review | null>(null)
-  const [order, setOrder] = useState<Order | null>(null)
+  const [orders, setOrders] = useState<Order[]>([])
   const [messages, setMessages] = useState<Message[]>([])
   const [trace, setTrace] = useState<Trace[]>([])
   const [draft, setDraft] = useState('')
@@ -190,8 +190,8 @@ function Ordering({ client, profile, onProfile }: {
     const abort = new AbortController()
     api(client, '/api/orders', { signal: abort.signal })
       .then(response => response.json())
-      .then((orders: Order[]) => {
-        if (!abort.signal.aborted && orders.length) setOrder(orders[orders.length - 1])
+      .then((nextOrders: Order[]) => {
+        if (!abort.signal.aborted && nextOrders.length) setOrders(nextOrders)
       })
       .catch(() => undefined)
     return () => abort.abort()
@@ -266,7 +266,8 @@ function Ordering({ client, profile, onProfile }: {
       }
       if (clearDraft) setDraft(current => current.trim() === message ? '' : current)
       if (turn.order) {
-        setOrder(turn.order)
+        const placed = turn.order
+        setOrders(previous => [...previous.filter(item => item.order_id !== placed.order_id), placed])
         const { cart: updated, ...settings }: CartStatus = await (
           await api(client, '/api/cart/status', { signal: abort.signal })
         ).json()
@@ -396,10 +397,38 @@ function Ordering({ client, profile, onProfile }: {
           </details>}
         </div>
       </section>
-      {order && <section className="panel panel-body" aria-label="Placed order">
-        <h2>Order placed</h2><p>{order.summary.destination} · {money(order.summary.total)}</p>
-        <p className="muted order-id">{order.order_id} · {order.status}</p>
-      </section>}
+      {orders.length > 0 && (() => {
+        const latest = orders[orders.length - 1]
+        const earlier = orders.slice(0, -1).reverse()
+        return <>
+          <section className="panel panel-body" aria-label="Placed order">
+            <h2>Order placed</h2>
+            {!!latest.summary.items?.length && <ul className="cart-items">
+              {latest.summary.items.map(item => <li key={item.dish_id}>
+                <span>{item.quantity} × {item.name}</span>
+                <strong>{money(item.quantity * item.unit_price)}</strong>
+              </li>)}
+            </ul>}
+            <p>{latest.summary.destination} · {money(latest.summary.total)}</p>
+            <p className="muted order-id">{latest.order_id} · {latest.status}</p>
+          </section>
+          {earlier.length > 0 && <details className="panel accordion">
+            <summary>Order history ({earlier.length})</summary>
+            <div className="accordion-body">
+              {earlier.map(past => <div key={past.order_id} className="order-facts">
+                {!!past.summary.items?.length && <ul className="cart-items">
+                  {past.summary.items.map(item => <li key={item.dish_id}>
+                    <span>{item.quantity} × {item.name}</span>
+                    <strong>{money(item.quantity * item.unit_price)}</strong>
+                  </li>)}
+                </ul>}
+                <p>{past.summary.destination} · {money(past.summary.total)}</p>
+                <p className="muted order-id">{past.order_id} · {past.status}</p>
+              </div>)}
+            </div>
+          </details>}
+        </>
+      })()}
       <details className="panel accordion profile">
         <summary>Delivery profile</summary>
         <div className="accordion-body">

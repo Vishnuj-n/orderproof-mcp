@@ -27,6 +27,7 @@ export type Review = {
   expires_at: string
   summary: {
     destination: string; eta_minutes: number | null; total: number
+    items?: CartItem[]
     cart_revision: number; checkout_revision: number
     order_limit: number | null; approved_budget: number | null
   }
