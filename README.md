@@ -229,6 +229,18 @@ The approved pre-fix Azure OpenAI run was provisional. It covered 25 cases and m
   - **Current baselines & evaluations** ([`results/README.md`](results/README.md)): Azure OpenAI (`gpt-5.4-mini`) for the 10-case rerun (`10/10 pass, demo=fail` before the Hinglish cart-edit fix) and 35-intent single-turn baselines (`2026-12-26_1932_intent-eval_35_baseline.json`, `2026-12-26_2024_intent-eval_35_after25.json`). Provider billing cost is recorded as `null` in raw reports until reconciled against the Azure portal billing statement; token and request counts are logged per run.
 - **Coding assistants**: Antigravity / AI coding assistants were used for implementation, test authoring, evaluation harnesses, and documentation review, with all behavior verified against `pytest` and real Streamable HTTP MCP clients.
 
+## Hosted operations, scale-to-zero recovery, and availability (through 31 January)
+
+- **Deployment:** Azure Container Apps (`orderproof-mcp`, resource group `rg-twiggy-genie`), revision `orderproof-mcp--0000004`, image `ghcr.io/vishnuj-n/orderproof-mcp:latest` (`sha256:064268c25573642eafbdcce32a6386f24e34703ddf354242c9cafce0512c7724`), with read-only Azure Files dataset mount (`twiggy-data-volume` → `/app/data/twiggy_genie_v1`).
+- **Scale-to-zero recovery:** Configured with `minReplicas: 0`, `maxReplicas: 1`, `cooldownPeriod: 300` s, `pollingInterval: 30` s, and HTTP `concurrentRequests: 10`. After idle, the first request wakes the replica from `ScaledToZero` (verified live on `orderproof-mcp--0000004`: `GET /` returned `200`, `POST /mcp` without bearer returned `401` with no redirect, and `get_menu` for `R023` succeeded over Streamable HTTP). Expect a short cold-start delay on the first request after idle.
+- **Cost & quota behavior:** Do **not** assume Azure Container Apps Consumption or model inference is free. Keep `TWIGGY_CHAT_MODEL_REQUEST_LIMIT=0` unless live model spend is explicitly approved, and obtain explicit approval before provisioning any metered resource or running live model checks. Direct `/mcp` and `/api/*` commerce calls use zero model quota.
+- **Persistence & Supabase Free pause risk:** Supabase Free projects can pause after 7 days of inactivity. Commerce tables (`twiggy_private.commerce_state`, `twiggy_private.evaluation_customers`) exist in the `twiggy_private` schema (separate from `public.customer_profiles`). Note that `TWIGGY_DATABASE_URL` is not currently configured on the Azure Container App, so restart-safe persistence on the hosted instance requires setting `TWIGGY_DATABASE_URL` and verifying a write survives a revision restart.
+- **Availability checks through 31 January:** Perform a lightweight end-to-end check twice weekly (no automated monitoring is provisioned):
+  1. `GET /` returns `200` (wakes container from idle if scaled to zero).
+  2. `POST /mcp` without bearer returns `401` with no redirect.
+  3. Issue a token with `POST /api/eval/token` and call `get_menu` for `R023` over `/mcp`.
+  4. Verify the Supabase `twiggy-genie` project is active (unpause from the Supabase dashboard if paused).
+
 ## Attestation
 
 - All code, tests, evaluation reports, and documentation in this repository were built for the India AI Open Round 2 submission after 21 Dec, 12 AM IST.
