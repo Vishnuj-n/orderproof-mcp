@@ -41,7 +41,7 @@ npm ci --prefix web && npm run typecheck --prefix web && npm run build --prefix 
 uv run --locked uvicorn twiggy_genie.app:app --env-file .env
 ```
 
-**LLM config (`.env`):** Set `LLM_API_KEY`, `LLM_BASE_URL` (OpenAI-compatible endpoint), and `LLM_MODEL` (for Gemini, Azure OpenAI, or any OpenAI-compatible provider). Retries are disabled by default so every call is counted against `TWIGGY_CHAT_MODEL_REQUEST_LIMIT`.
+**LLM config (`.env`):** Set `LLM_API_KEY`, `LLM_BASE_URL` (OpenAI-compatible endpoint), and `LLM_MODEL` (for Gemini, Azure OpenAI, or any OpenAI-compatible provider). Automatic SDK retries are disabled (`max_retries=0`) to avoid uncounted requests and unexpected billing; every request sent to the provider counts against `TWIGGY_CHAT_MODEL_REQUEST_LIMIT`.
 
 ## Evaluator access (no login needed)
 
@@ -78,7 +78,7 @@ Full tables and run notes live in [results/README.md](results/README.md) and [re
 - **35-intent baselines (Azure OpenAI `gpt-5.4-mini`):** [`baseline`](results/2026-12-26_1932_intent-eval_35_baseline.json) (2.26 mean tools, 2,634 ms, 0 safety violations) and [`after25`](results/2026-12-26_2024_intent-eval_35_after25.json) (3.20 mean tools, 2,853 ms, 0 safety violations, 0 fails).
 - **Failure → fix → rerun:** Clef `classify_turn` over-blocked high-value orders 117–120 → narrowed in `twiggy_genie/clef.py` → `ab-clef-narrowed-8` passed 4/4 on 117–120.
 - **Historical Round 3 (Gemini `gemini-3.5-flash-lite` free tier):** [`initial`](results/2026-12-23_1347_experiment_10_round3.json) (7/10, 0 safety violations) → [`rerun`](results/2026-12-23_1356_experiment_10_round3-rerun.json) (10/10, demo pass, 0 safety violations).
-- **Costs:** Recorded as `null` until reconciled against provider billing statements.
+- **Costs:** Per-run costs in `results/*.json` remain `null` (not reported by the API or attributable to individual runs). Azure Cost Management (`ActualCost`, 1–28 Dec 2026, queried 28 Dec) shows **₹63.01 INR** total on the subscription (`Azure for Students`): **₹63.01** (`50.24` input + `12.47` output + `0.30` cached input) on the shared Foundry Models resource `ai_test/dayglance` (`gpt-5.4-mini`, Dec 20–28), **<₹0.01** (`₹0.00008`) on `rg-twiggy-genie` Storage, and **₹0.00** billed so far on Log Analytics, Bandwidth, and Container Apps (`orderproof-mcp`). Gemini Round 3 used the free tier. Note: recent usage may lag in Cost Management, and `dayglance` spend is resource-level (not split per eval run).
 
 Dry-run the harness locally (zero model calls):
 
@@ -90,7 +90,7 @@ See [docs/demo.md](docs/demo.md) for the Pune walkthrough and live experiment st
 
 ## AI usage log
 
-- **Runtime models:** Gemini (`gemini-3.5-flash-lite`, free tier) for early Round 3 runs; Azure OpenAI (`gpt-5.4-mini`) for current 35-intent baselines and Clef A/B evals. Billing cost is unverified (`null`) until checked in the portal.
+- **Runtime models:** Gemini (`gemini-3.5-flash-lite`, free tier) for early Round 3 runs; Azure OpenAI (`gpt-5.4-mini` on `ai_test/dayglance`) for current 35-intent baselines and Clef A/B evals. Azure Cost Management (`ActualCost`, 1–28 Dec 2026) shows **₹63.01 INR** billed on `dayglance` and **<₹0.01** on `rg-twiggy-genie` Storage (`₹0.00` billed so far on Container Apps); per-run costs in `results/*.json` remain `null`.
 - **Coding assistants:** Antigravity / AI coding assistants were used for code, tests, eval harnesses, and docs; behavior was verified against `pytest`, Langfuse traces, and real MCP/HTTP clients.
 
 ## Hosted deployment
