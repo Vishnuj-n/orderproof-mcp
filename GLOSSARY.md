@@ -28,12 +28,16 @@ _Do not call it_: Expired preview
 The customer's explicit agreement to place the order shown in the **Order preview**. A request to edit the **Cart** does not count as approval.
 _Do not call it_: Preview
 
-**Default budget**:
-The customer's usual spending limit for a whole **Cart**. Exceeding it requires the customer's permission.
+**Default budget** (UI: **Saved budget**):
+The customer's usual spending limit for a whole **Cart**, saved on their profile. Exceeding it requires a **One-time override** (customer permission).
 _Do not call it_: Per-dish limit
 
-**Order limit**:
-A spending cap the customer gives for this particular **Order**. It applies until the customer changes it.
+**One-time override** (API: `approved_budget`):
+The customer's permission to raise the **Default budget** for this particular **Order** only.
+_Do not call it_: Order limit
+
+**Order limit** (UI: **Hard cap**):
+A strict maximum spending cap the customer sets for this particular **Order**. It applies until the customer changes it. When both a budget and a **Hard cap** are set, the lower amount applies.
 _Do not call it_: Default budget
 
 **High-value order**:

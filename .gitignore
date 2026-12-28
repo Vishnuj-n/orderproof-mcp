@@ -42,3 +42,4 @@ dist/
 pack_repomix.py
 .repomixignore
 *.xml
+repomix-domains/
