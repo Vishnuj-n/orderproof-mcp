@@ -6,7 +6,7 @@ from pathlib import Path
 from re import findall
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, TypeAdapter
 
 from twiggy_genie.delivery import Coordinates, travel_minutes
 from twiggy_genie.domain import Diet, NonBlank, canonical_allergen, expand_allergen
@@ -54,6 +54,37 @@ class Dish(BaseModel):
 class Menu(BaseModel):
     restaurant: Restaurant
     dishes: list[Dish]
+    _cuisine_words: frozenset[str] | None = PrivateAttr(default=None)
+    _restaurant_words: frozenset[str] | None = PrivateAttr(default=None)
+    _dish_words: dict[str, frozenset[str]] | None = PrivateAttr(default=None)
+
+    def _build_search_index(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], dict[str, frozenset[str]]]:
+        cuisine_words = frozenset(_category_words(self.restaurant.cuisine))
+        restaurant_words = (
+            frozenset(_category_words(f"{self.restaurant.id} {self.restaurant.name}"))
+            | cuisine_words
+        )
+        dish_words = {
+            dish.id: frozenset(_category_words(f"{dish.id} {dish.name}"))
+            for dish in self.dishes
+        }
+        self._cuisine_words = cuisine_words
+        self._restaurant_words = restaurant_words
+        self._dish_words = dish_words
+        return cuisine_words, restaurant_words, dish_words
+
+    def _search_index(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], dict[str, frozenset[str]]]:
+        if (
+            self._cuisine_words is None
+            or self._restaurant_words is None
+            or self._dish_words is None
+        ):
+            return self._build_search_index()
+        return self._cuisine_words, self._restaurant_words, self._dish_words
 
 
 class RestaurantSearch(BaseModel):
@@ -217,17 +248,18 @@ def search_menus(
     if filters.max_price is not None:
         max_price = min(max_price, filters.max_price)
     restaurants: list[RestaurantMatch] = []
-    alternatives: list[tuple[tuple[int, float, bool, int, bool, int], Restaurant, DishEstimate]] = []
+    alternatives: list[tuple[tuple[int, float, bool, int, bool, int], Restaurant, Dish, int | None]] = []
     for menu in menus.values():
         restaurant = menu.restaurant
         if restaurant.city != city or not restaurant.is_open:
             continue
         if filters.min_rating is not None and restaurant.rating < filters.min_rating:
             continue
-        travel = restaurant.delivery_travel_minutes(coordinates)
-        cuisine_words = _category_words(restaurant.cuisine)
+        cuisine_words, restaurant_words, dish_words_by_id = menu._search_index()
         cuisine_matches = not cuisine or cuisine_words == cuisine
-        restaurant_words = _category_words(f"{restaurant.id} {restaurant.name}") | cuisine_words
+        if not cuisine_matches and restaurants:
+            continue
+        travel = restaurant.delivery_travel_minutes(coordinates)
         matches: list[DishEstimate] = []
         for dish in menu.dishes:
             if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
@@ -246,11 +278,17 @@ def search_menus(
                 eta is None or eta > filters.max_eta_minutes
             ):
                 continue
-            estimate = DishEstimate(**dish.model_dump(), eta_minutes=eta)
-            dish_words = _category_words(f"{dish.id} {dish.name}")
-            if cuisine_matches and (query <= (dish_words | cuisine_words) or query <= restaurant_words):
-                matches.append(estimate)
-            else:
+            dish_words = dish_words_by_id.get(dish.id)
+            if dish_words is None:
+                dish_words = frozenset(_category_words(f"{dish.id} {dish.name}"))
+            if cuisine_matches and (
+                query <= restaurant_words
+                or all(word in dish_words or word in cuisine_words for word in query)
+            ):
+                matches.append(DishEstimate(**dish.model_dump(), eta_minutes=eta))
+                if alternatives:
+                    alternatives.clear()
+            elif not restaurants and not matches:
                 rank = (
                     -len(query & dish_words),
                     -round(_fuzzy_overlap(query, dish_words), 2),
@@ -259,7 +297,7 @@ def search_menus(
                     eta is None,
                     eta or 0,
                 )
-                alternatives.append((rank, restaurant, estimate))
+                alternatives.append((rank, restaurant, dish, eta))
         if matches:
             restaurants.append(RestaurantMatch(restaurant=restaurant, dishes=matches))
 
@@ -268,10 +306,12 @@ def search_menus(
 
     alternatives.sort(key=lambda option: option[0])
     alternative_menus: dict[str, RestaurantMatch] = {}
-    for _, restaurant, dish in alternatives[:5]:
+    for _, restaurant, dish, eta in alternatives[:5]:
         if restaurant.id not in alternative_menus:
             alternative_menus[restaurant.id] = RestaurantMatch(restaurant=restaurant, dishes=[])
-        alternative_menus[restaurant.id].dishes.append(dish)
+        alternative_menus[restaurant.id].dishes.append(
+            DishEstimate(**dish.model_dump(), eta_minutes=eta)
+        )
     message = f"No matching dishes in {city}."
     if alternatives:
         message += " Review these local options and ask before substituting."
@@ -301,7 +341,10 @@ def load_menus(directory: Path) -> dict[str, Menu]:
     for dish in dishes:
         by_restaurant[dish.restaurant_id].append(dish)
 
-    return {
+    menus = {
         restaurant.id: Menu(restaurant=restaurant, dishes=by_restaurant[restaurant.id])
         for restaurant in restaurants
     }
+    for menu in menus.values():
+        menu._build_search_index()
+    return menus

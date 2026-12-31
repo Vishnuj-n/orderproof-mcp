@@ -15,7 +15,7 @@ Next, we would persist chat sessions and pending approvals in PostgreSQL across 
 | Streamable HTTP MCP (`/mcp`, 8 required + `update_cart`) | Done & tested (`tests/test_mcp_http.py`, `tests/test_checkout.py`) |
 | Shared Commerce HTTP API (`/api/*`) | Done & tested (`twiggy_genie/commerce.py`) |
 | Search, diet/allergen checks, ETA & alternatives | Done & tested (`tests/test_catalog_eval.py`) |
-| Chat controller & catalog injection defense | Done & tested (`tests/test_chat.py`, `tests/test_chat_catalog_safety.py`) |
+| Chat controller & catalog injection defense | Done & tested (`tests/test_chat_controller_guards.py`, `tests/test_chat_catalog_safety.py`) |
 | React UI, Supabase Auth, order items & history | Done & tested (`tests/test_web_account.py`) |
 | PostgreSQL persistence (`TWIGGY_DATABASE_URL`) | Implemented (`survive_restart` test gated on `TWIGGY_TEST_DATABASE_URL`) |
 | Docker & GHCR publish | Configured ([`Dockerfile`](Dockerfile), [`compose.yaml`](compose.yaml), [workflow](.github/workflows/ghcr-publish.yml)) |
