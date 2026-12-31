@@ -183,7 +183,7 @@ function TraceSteps({ snapshot, live }: { snapshot: TurnSnapshot; live: boolean 
 }
 
 function InlineTrace({ snapshot, live = false }: { snapshot: TurnSnapshot; live?: boolean }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(true)
   const panelId = useId()
   const clefStatus = overallClefStatus(snapshot)
   const totalMs = totalTraceMs(snapshot)
@@ -368,12 +368,16 @@ function Customer({ client, email }: { client: SupabaseClient; email: string }) 
         {profile && (
           <button
             type="button"
+            role="switch"
+            aria-checked={showInspector}
             className={`inspector-toggle ${showInspector ? 'active' : ''}`}
-            aria-pressed={showInspector}
             onClick={() => setShowInspector(value => !value)}
+            title="Show or hide safety checks, tool calls, and policy steps for each reply"
           >
-            <span className="inspector-toggle-dot" aria-hidden="true" />
-            Under the Hood
+            <span className="inspector-toggle-label">Show AI checks</span>
+            <span className="inspector-switch" aria-hidden="true">
+              <span className="inspector-switch-thumb" />
+            </span>
           </button>
         )}
         {email && <span className="email-pill" title={email}>{email}</span>}
