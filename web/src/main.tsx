@@ -61,6 +61,15 @@ function formatArgs(args?: Record<string, unknown> | null): string {
   return entries.map(([k, v]) => `${k}=${typeof v === 'string' ? `"${v}"` : JSON.stringify(v)}`).join(' · ')
 }
 
+const guardrailReasonLabels: Record<string, string> = {
+  deterministic_option_list: 'Skipped (deterministic option list)',
+  not_configured: 'Skipped (Clef not configured)',
+}
+
+function formatGuardrailReason(reason: string): string {
+  return guardrailReasonLabels[reason] ?? reason
+}
+
 function GuardrailRow({ item, stepIndex = 0, live = false }: {
   item: GuardrailTrace; stepIndex?: number; live?: boolean
 }) {
@@ -76,7 +85,7 @@ function GuardrailRow({ item, stepIndex = 0, live = false }: {
           <span className={`badge status-${item.status}`}>{item.status}</span>
         </span>
       </div>
-      {item.reason && <p className="pipeline-reason">{item.reason}</p>}
+      {item.reason && <p className="pipeline-reason">{formatGuardrailReason(item.reason)}</p>}
     </div>
   )
 }
@@ -104,6 +113,7 @@ function TraceSteps({ snapshot, live }: { snapshot: TurnSnapshot; live: boolean 
   const replyStepNum = 3 + (writeVerifier ? 1 : 0) + (hasPolicy ? 1 : 0)
   const writeStepIndex = 1 + snapshot.tools.length
   const replyStepIndex = writeStepIndex + (writeVerifier ? 1 : 0)
+  const searchCount = snapshot.tools.filter(item => item.name === 'search_restaurants').length
 
   return (
     <div className="inline-trace-body">
@@ -143,6 +153,11 @@ function TraceSteps({ snapshot, live }: { snapshot: TurnSnapshot; live: boolean 
         ) : (
           <p className="muted pipeline-empty">{live ? 'Waiting for tool calls…' : 'No MCP tool calls'}</p>
         )}
+        {live && searchCount >= 2 && (
+          <p className="muted pipeline-reason">
+            Refining search (attempt {searchCount}) — trying broader options…
+          </p>
+        )}
       </div>
 
       {writeVerifier && (
@@ -175,7 +190,7 @@ function TraceSteps({ snapshot, live }: { snapshot: TurnSnapshot; live: boolean 
       <div className="pipeline-group">
         <div className="pipeline-group-title">{replyStepNum}. Reply Check (Clef)</div>
         {replyVerifier ? <GuardrailRow item={replyVerifier} stepIndex={replyStepIndex} live={live} /> : (
-          <p className="muted pipeline-empty">{live ? 'Waiting…' : 'Not invoked on this turn'}</p>
+          <p className="muted pipeline-empty">{live ? 'Waiting…' : 'Not needed on this turn'}</p>
         )}
       </div>
     </div>
@@ -187,6 +202,7 @@ function InlineTrace({ snapshot, live = false }: { snapshot: TurnSnapshot; live?
   const panelId = useId()
   const clefStatus = overallClefStatus(snapshot)
   const totalMs = totalTraceMs(snapshot)
+  const searchCount = snapshot.tools.filter(item => item.name === 'search_restaurants').length
 
   if (live) {
     return (
@@ -195,6 +211,7 @@ function InlineTrace({ snapshot, live = false }: { snapshot: TurnSnapshot; live?
           <span className="inline-trace-pills">
             <span className="live-dot" aria-hidden="true" />
             <span className="mini-pill">{snapshot.tools.length} MCP</span>
+            {searchCount >= 2 && <span className="mini-pill">Search {searchCount}</span>}
             <span className={`badge status-${clefStatus}`}>
               {snapshot.guardrails.length ? `Clef ${clefStatus}` : 'Clef running…'}
             </span>
@@ -836,7 +853,7 @@ function Ordering({ client, profile, onProfile, showInspector }: {
       </div>
       <form className="composer" onSubmit={onSubmit}>
         {error && <p className="error" role="alert">{error}</p>}
-        {showInspector && (
+        {showInspector && messages.length > 0 && (
           <div className="composer-guardrails" aria-label="Test the guardrails">
             <span className="composer-guardrails-label">Guardrails:</span>
             <div className="guardrail-chips">

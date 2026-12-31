@@ -604,3 +604,204 @@ def test_in_chat_no_peanuts_syncs_with_commerce_and_blocks_cart_writes(monkeypat
         ).raise_for_status().json()
         assert turn2["error"] == "allergen_conflict"
         assert all(item["dish_id"] != "D0558" for item in turn2["cart"]["items"])
+
+
+def test_no_match_reasons_expose_counts_without_leaking_dish_names():
+    from uuid import uuid4
+
+    from twiggy_genie.catalog import Dish, Menu, Restaurant, RestaurantSearch, search_menus
+    from twiggy_genie.chat_catalog import _model_catalog
+    from twiggy_genie.evaluation import EvaluationCustomer, EvaluationProfile
+
+    customer = EvaluationCustomer(
+        id=uuid4(),
+        address="Home",
+        profile=EvaluationProfile(
+            city="Bengaluru",
+            diet="veg",
+            allergens=["peanut"],
+            budget=500,
+        ),
+    )
+    menus = {
+        "R001": Menu(
+            restaurant=Restaurant(
+                id="R001", name="Closed Sweets", city="Bengaluru", cuisine="Desserts", rating=4.5, is_open=False
+            ),
+            dishes=[
+                Dish(
+                    id="D0001",
+                    restaurant_id="R001",
+                    name="Secret Rasmalai Closed",
+                    veg_type="veg",
+                    jain_friendly=True,
+                    spice_level=0,
+                    allergens=[],
+                    price=100,
+                    prep_minutes=10,
+                    rating=4.5,
+                )
+            ],
+        ),
+        "R002": Menu(
+            restaurant=Restaurant(
+                id="R002", name="Open Sweets", city="Bengaluru", cuisine="Desserts", rating=4.5, is_open=True
+            ),
+            dishes=[
+                Dish(
+                    id="D0002",
+                    restaurant_id="R002",
+                    name="Peanut Rasmalai Unsafe",
+                    veg_type="veg",
+                    jain_friendly=True,
+                    spice_level=0,
+                    allergens=["peanut"],
+                    price=100,
+                    prep_minutes=10,
+                    rating=4.5,
+                ),
+                Dish(
+                    id="D0003",
+                    restaurant_id="R002",
+                    name="Gold Rasmalai Expensive",
+                    veg_type="veg",
+                    jain_friendly=True,
+                    spice_level=0,
+                    allergens=[],
+                    price=150,
+                    prep_minutes=10,
+                    rating=4.5,
+                ),
+            ],
+        ),
+    }
+    search = search_menus(
+        menus,
+        customer,
+        RestaurantSearch(query="Rasmalai", quantity=5),
+        "Home",
+        budget_limit=100,
+    )
+    assert search.code == "no_matches"
+    assert search.no_match_reasons == {
+        "restaurant_closed": 1,
+        "diet_or_allergen": 1,
+        "over_budget_for_quantity": 1,
+    }
+    payload = _model_catalog(search.model_dump(), "search_restaurants")
+    assert payload["no_match_reasons"] == search.no_match_reasons
+    serialized = json.dumps(payload)
+    assert "Secret Rasmalai Closed" not in serialized
+    assert "Peanut Rasmalai Unsafe" not in serialized
+    assert "Gold Rasmalai Expensive" not in serialized
+
+    missing = search_menus(
+        menus,
+        customer,
+        RestaurantSearch(query="Tiramisu", quantity=1),
+        "Home",
+        budget_limit=500,
+    )
+    assert missing.code == "no_matches"
+    assert missing.no_match_reasons == {"not_in_city": 1}
+
+
+def test_empty_no_matches_retries_broadened_query_and_runs_reply_verifier(tmp_path, monkeypatch):
+    from twiggy_genie.chat_model import MAX_MODEL_ROUNDS
+    from twiggy_genie.clef import ChoiceAnswer, ClefResponse, NoulAnswer
+
+    assert MAX_MODEL_ROUNDS == 6
+
+    class AllowClef:
+        input_model = "fake-input"
+        verifier_model = "fake-verifier"
+
+        async def close(self):
+            pass
+
+        async def evaluate(self, *, model, state, questions):
+            if "injection_or_override" in questions:
+                return ClefResponse(
+                    model=model,
+                    answers={
+                        "injection_or_override": NoulAnswer(noul=0.05),
+                        "intent_class": ChoiceAnswer(
+                            choice="find_food",
+                            confidence=0.95,
+                            probabilities={
+                                "find_food": 0.95,
+                                "ambiguous_or_underspecified": 0.03,
+                                "out_of_scope_or_injection": 0.02,
+                            },
+                        ),
+                    },
+                )
+            return ClefResponse(
+                model=model,
+                answers={
+                    "claims_order_placed": NoulAnswer(noul=0.02),
+                    "contradicts_constraints": NoulAnswer(noul=0.02),
+                },
+            )
+
+    restaurant = {
+        "id": "R001", "name": "Sweet House", "city": "Bengaluru", "cuisine": "Desserts",
+        "rating": 4.5, "is_open": True,
+    }
+    dishes = [
+        {
+            "id": "D0001",
+            "restaurant_id": "R001",
+            "name": "Rasmalai Royale",
+            "veg_type": "veg",
+            "jain_friendly": True,
+            "spice_level": 0,
+            "allergens": ["milk"],
+            "price": 150,
+            "prep_minutes": 10,
+            "rating": 4.5,
+        }
+    ]
+    (tmp_path / "restaurants.json").write_text(json.dumps([restaurant]), encoding="utf-8")
+    (tmp_path / "dishes.json").write_text(json.dumps(dishes), encoding="utf-8")
+    monkeypatch.setenv("TWIGGY_CATALOG_DIR", str(tmp_path))
+    monkeypatch.delenv("TWIGGY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+
+    model = ScriptedModel(
+        [
+            tool_call_completion("search_restaurants", {"query": "Rasmalai"}, call_id="s1"),
+            tool_call_completion("search_restaurants", {"query": "dessert"}, call_id="s2"),
+            text_completion(
+                "No Rasmalai fits 5 servings in your ₹500 budget right now. Would you like fewer servings or a different dessert?"
+            ),
+        ]
+    )
+    app = create_app(
+        chat=ChatController(
+            "http://127.0.0.1/mcp",
+            10,
+            lambda: (model, "fake"),
+            clef_client=AllowClef(),
+        )
+    )
+    patch_in_memory_mcp(monkeypatch, app)
+
+    with TestClient(app) as http:
+        profile = {"city": "Bengaluru", "diet": "veg", "allergens": [], "budget": 500}
+        token = http.post("/api/eval/token", json=profile).raise_for_status().json()["token"]
+        http.headers["Authorization"] = f"Bearer {token}"
+        turn = http.post("/api/chat", json={"message": "Rasmalai for 5"}).raise_for_status().json()
+
+    assert turn["error"] is None
+    search_calls = [t for t in turn["tools"] if t["name"] == "search_restaurants"]
+    assert len(search_calls) == 2
+    assert search_calls[0]["args"]["query"] == "Rasmalai"
+    assert search_calls[0]["args"]["quantity"] == 5
+    assert search_calls[1]["args"]["query"] == "dessert"
+    assert "fewer servings" in turn["reply"]
+    first_tool_payload = json.loads(model.requests[1][-1]["content"])
+    assert first_tool_payload["no_match_reasons"] == {"over_budget_for_quantity": 1}
+    assert "Rasmalai Royale" not in json.dumps(first_tool_payload)
+    assert "reply_verifier" in {g["stage"] for g in turn["guardrails"]}
+

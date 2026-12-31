@@ -14,7 +14,7 @@ from twiggy_genie.commerce import CartAddition, CartEdit
 from twiggy_genie.llm import create_model_client
 from twiggy_genie.tracing import trace_observation
 
-MAX_MODEL_ROUNDS = 4
+MAX_MODEL_ROUNDS = 6
 TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -57,7 +57,10 @@ TOOL_MODELS = {
     "preview_order": NoArguments,
 }
 TOOL_DESCRIPTIONS = {
-    "search_restaurants": "Search the customer's city for eligible dishes and alternatives.",
+    "search_restaurants": (
+        "Search the customer's city by dish name, restaurant name, or cuisine for eligible dishes "
+        "and alternatives. On no_matches, returns aggregate no_match_reasons without unsafe dish names."
+    ),
     "get_menu": "Find exact dish IDs, names, variant prices and listed allergens.",
     "add_to_cart": "Add the requested dish by its original menu ID and restaurant ID.",
     "update_cart": "Set an existing cart line to an absolute quantity or propose an atomic replacement.",

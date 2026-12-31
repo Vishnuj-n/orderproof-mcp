@@ -58,12 +58,18 @@ def _model_menu(restaurant: Restaurant, dishes: Sequence[Dish], limit: int) -> d
 def _model_catalog(result: dict, tool: str) -> dict:
     if tool == "search_restaurants" and result.get("code") in {"matches", "no_matches"}:
         search = SearchResults.model_validate(result)
-        return {
+        payload: dict = {
             "city": search.city,
             "code": search.code,
             "restaurants": [_model_menu(match.restaurant, match.dishes, 8) for match in search.restaurants[:6]],
             "alternatives": [_model_menu(match.restaurant, match.dishes, 8) for match in search.alternatives[:6]],
         }
+        if search.code == "no_matches":
+            if search.no_match_reasons:
+                payload["no_match_reasons"] = search.no_match_reasons
+            if search.message:
+                payload["message"] = search.message
+        return payload
     if tool == "get_menu" and "restaurant" in result:
         menu = Menu.model_validate(result)
         return _model_menu(menu.restaurant, menu.dishes, 32)

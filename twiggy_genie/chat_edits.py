@@ -81,17 +81,24 @@ def offer_swap(
     )
 
 
-def offer_search_choices(
-    turn: Any, state: Any, constraints: TurnConstraints, search: SearchResults
-) -> None:
+def eligible_search_options(
+    turn: Any, constraints: TurnConstraints, search: SearchResults
+) -> list[tuple[Any, Any]]:
     quantity = constraints.quantity or 1
-    options = [
+    return [
         (match.restaurant, dish)
         for match in (search.restaurants or search.alternatives)
         for dish in match.dishes
         if (constraints.cap is None or turn.cart.subtotal + quantity * dish.price <= constraints.cap)
         and (constraints.eta is None or dish.eta_minutes is not None and dish.eta_minutes <= constraints.eta)
     ][:3]
+
+
+def offer_search_choices(
+    turn: Any, state: Any, constraints: TurnConstraints, search: SearchResults
+) -> None:
+    quantity = constraints.quantity or 1
+    options = eligible_search_options(turn, constraints, search)
     prefix = f"I couldn’t find an exact match in {search.city}. " if search.code == "no_matches" else ""
     if not options:
         turn.reply = prefix + "Which dish or constraint would you like to change?"

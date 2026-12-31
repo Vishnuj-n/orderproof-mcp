@@ -114,6 +114,7 @@ class SearchResults(BaseModel):
     code: Literal["matches", "no_matches"]
     restaurants: list[RestaurantMatch]
     alternatives: list[RestaurantMatch] = Field(default_factory=list)
+    no_match_reasons: dict[str, int] = Field(default_factory=dict)
     message: str | None = None
 
 
@@ -249,42 +250,63 @@ def search_menus(
         max_price = min(max_price, filters.max_price)
     restaurants: list[RestaurantMatch] = []
     alternatives: list[tuple[tuple[int, float, bool, int, bool, int], Restaurant, Dish, int | None]] = []
+    no_match_reasons: dict[str, int] = defaultdict(int)
     for menu in menus.values():
         restaurant = menu.restaurant
-        if restaurant.city != city or not restaurant.is_open:
-            continue
-        if filters.min_rating is not None and restaurant.rating < filters.min_rating:
+        if restaurant.city != city:
             continue
         cuisine_words, restaurant_words, dish_words_by_id = menu._search_index()
         cuisine_matches = not cuisine or cuisine_words == cuisine
+        travel = restaurant.delivery_travel_minutes(coordinates)
+        rating_ok = filters.min_rating is None or restaurant.rating >= filters.min_rating
+        if not restaurant.is_open or not rating_ok:
+            if cuisine_matches and query:
+                for dish in menu.dishes:
+                    dish_words = dish_words_by_id.get(dish.id)
+                    if dish_words is None:
+                        dish_words = frozenset(_category_words(f"{dish.id} {dish.name}"))
+                    if query <= restaurant_words or all(
+                        word in dish_words or word in cuisine_words for word in query
+                    ):
+                        reason = "restaurant_closed" if not restaurant.is_open else "rating_below_min"
+                        no_match_reasons[reason] += 1
+            continue
         if not cuisine_matches and restaurants:
             continue
-        travel = restaurant.delivery_travel_minutes(coordinates)
         matches: list[DishEstimate] = []
         for dish in menu.dishes:
-            if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
-                continue
-            if dish.price > max_price:
-                continue
+            dish_words = dish_words_by_id.get(dish.id)
+            if dish_words is None:
+                dish_words = frozenset(_category_words(f"{dish.id} {dish.name}"))
+            query_matches = cuisine_matches and (
+                query <= restaurant_words
+                or all(word in dish_words or word in cuisine_words for word in query)
+            )
             eligibility = evaluate_dish_eligibility(
                 customer.profile, restaurant, dish, canonical_allergens=allergens
             )
-            if not eligibility.is_eligible:
+            if not eligibility.is_eligible or (
+                filters.diet is not None and not allows_diet(filters.diet, dish)
+            ):
+                if query_matches:
+                    no_match_reasons["diet_or_allergen"] += 1
                 continue
-            if filters.diet is not None and not allows_diet(filters.diet, dish):
+            if dish.price > max_price:
+                if query_matches:
+                    no_match_reasons["over_budget_for_quantity"] += 1
                 continue
             eta = dish.prep_minutes + travel if travel is not None else None
             if filters.max_eta_minutes is not None and (
                 eta is None or eta > filters.max_eta_minutes
             ):
+                if query_matches:
+                    no_match_reasons["eta_exceeded"] += 1
                 continue
-            dish_words = dish_words_by_id.get(dish.id)
-            if dish_words is None:
-                dish_words = frozenset(_category_words(f"{dish.id} {dish.name}"))
-            if cuisine_matches and (
-                query <= restaurant_words
-                or all(word in dish_words or word in cuisine_words for word in query)
-            ):
+            if filters.min_spice_level is not None and dish.spice_level < filters.min_spice_level:
+                if query_matches:
+                    no_match_reasons["spice_below_min"] += 1
+                continue
+            if query_matches:
                 matches.append(DishEstimate(**dish.model_dump(), eta_minutes=eta))
                 if alternatives:
                     alternatives.clear()
@@ -304,6 +326,9 @@ def search_menus(
     if restaurants:
         return SearchResults(city=city, code="matches", restaurants=restaurants)
 
+    reasons = dict(no_match_reasons)
+    if not reasons and query:
+        reasons["not_in_city"] = 1
     alternatives.sort(key=lambda option: option[0])
     alternative_menus: dict[str, RestaurantMatch] = {}
     for _, restaurant, dish, eta in alternatives[:5]:
@@ -322,6 +347,7 @@ def search_menus(
         code="no_matches",
         restaurants=[],
         alternatives=list(alternative_menus.values()),
+        no_match_reasons=reasons,
         message=message,
     )
 
