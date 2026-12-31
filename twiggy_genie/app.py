@@ -46,6 +46,7 @@ from twiggy_genie.catalog import (
 )
 from twiggy_genie.chat import (
     ChatController,
+    ChatHistory,
     ChatObserver,
     ChatRequest,
     ChatTurn,
@@ -509,6 +510,15 @@ def create_app(
         token, identity = await authenticate_bearer(credentials)
         async with locked_customer(identity, token, missing_profile=missing_http_profile) as customer:
             return token, customer
+
+    @app.get("/api/chat/history")
+    async def chat_history(
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatHistory:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        return await chat_controller.history(customer.id)
 
     @app.post("/api/chat")
     async def chat_turn(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -8,7 +9,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from twiggy_genie.chat import ChatReview, Conversation, SwapChoice
+from twiggy_genie.chat import ChatController, ChatReview, Conversation, SwapChoice
 from twiggy_genie.chat_intent import TurnConstraints
 from twiggy_genie.chat_state import ChatSessionStore
 from twiggy_genie.commerce import CartEdit, CartItem, CheckoutChallenge, OrderSummary
@@ -185,3 +186,57 @@ def test_postgres_store_skip_unchanged_jsonb_and_prune() -> None:
     prune_sql, prune_params = connection.execute.call_args[0]
     assert "delete from twiggy_private.chat_sessions" in prune_sql
     assert isinstance(prune_params[0], datetime)
+
+
+def test_chat_controller_history_maps_roles_in_memory_and_from_db() -> None:
+    customer_id = uuid4()
+    controller = ChatController(mcp_url="http://localhost:8000/mcp", model_factory=MagicMock())
+
+    empty = asyncio.run(controller.history(customer_id))
+    assert empty.messages == []
+
+    controller._conversations[customer_id] = Conversation(
+        history=[
+            {"role": "user", "content": "Show veg desserts"},
+            {"role": "assistant", "content": "Here are two options."},
+            {"role": "system", "content": "ignored"},
+            {"role": "assistant", "content": "   "},
+        ]
+    )
+    loaded = asyncio.run(controller.history(customer_id))
+    assert [(m.role, m.text) for m in loaded.messages] == [
+        ("customer", "Show veg desserts"),
+        ("genie", "Here are two options."),
+    ]
+
+    persisted_state = {
+        "history": [
+            {"role": "user", "content": "Add gulab jamun"},
+            {"role": "assistant", "content": "Added to your cart."},
+        ],
+        "avoid": [],
+        "choice_prices": {},
+        "choice_options": [],
+    }
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (persisted_state,)
+    connection = MagicMock()
+    connection.execute.return_value = cursor
+    database = MagicMock()
+
+    @contextmanager
+    def fake_transaction():
+        yield connection
+
+    database.transaction = fake_transaction
+
+    db_controller = ChatController(
+        mcp_url="http://localhost:8000/mcp",
+        model_factory=MagicMock(),
+        database=database,
+    )
+    db_loaded = asyncio.run(db_controller.history(customer_id))
+    assert [(m.role, m.text) for m in db_loaded.messages] == [
+        ("customer", "Add gulab jamun"),
+        ("genie", "Added to your cart."),
+    ]

@@ -6,7 +6,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import httpx
@@ -131,6 +131,8 @@ __all__ = [
     "EMPTY_CART_QUESTION",
     "REFUSAL_EXPLANATIONS",
     "ChatController",
+    "ChatHistory",
+    "ChatHistoryMessage",
     "ChatObserver",
     "ChatRequest",
     "ChatReview",
@@ -181,6 +183,15 @@ class ChatTurnDetails(BaseModel):
 class ChatTurn(ChatTurnDetails):
     tools: list[ToolTrace] = Field(default_factory=list)
     usage: ModelUsage = Field(default_factory=ModelUsage)
+
+
+class ChatHistoryMessage(BaseModel):
+    role: Literal["customer", "genie"]
+    text: str
+
+
+class ChatHistory(BaseModel):
+    messages: list[ChatHistoryMessage] = Field(default_factory=list)
 
 
 @dataclass
@@ -251,6 +262,30 @@ class ChatController:
         await self._model.close()
         if self._clef is not None:
             await self._clef.close()
+
+    async def history(self, customer_id: UUID) -> ChatHistory:
+        raw_history: list[Any] = []
+        if self._database is not None:
+            raw_state = await run_in_threadpool(self._sessions.load_raw, customer_id)
+            if raw_state is not None:
+                raw_history = self._sessions.restore(raw_state)["history"]
+        else:
+            state = self._conversations.get(customer_id)
+            if state is not None:
+                raw_history = list(state.history)
+        messages: list[ChatHistoryMessage] = []
+        for entry in raw_history:
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("role")
+            content = entry.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if role == "user":
+                messages.append(ChatHistoryMessage(role="customer", text=content))
+            elif role == "assistant":
+                messages.append(ChatHistoryMessage(role="genie", text=content))
+        return ChatHistory(messages=messages)
 
     def _tool_caller(
         self, session: ClientSession, turn: ChatTurn

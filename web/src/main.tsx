@@ -188,6 +188,20 @@ function Ordering({ client, profile, onProfile }: {
 
   useEffect(() => {
     const abort = new AbortController()
+    api(client, '/api/chat/history', { signal: abort.signal })
+      .then(response => response.json())
+      .then((history: { messages?: Message[] }) => {
+        const nextMessages = history.messages ?? []
+        if (!abort.signal.aborted && nextMessages.length) {
+          setMessages(previous => previous.length ? previous : nextMessages)
+        }
+      })
+      .catch(() => undefined)
+    return () => abort.abort()
+  }, [client])
+
+  useEffect(() => {
+    const abort = new AbortController()
     api(client, '/api/orders', { signal: abort.signal })
       .then(response => response.json())
       .then((nextOrders: Order[]) => {
