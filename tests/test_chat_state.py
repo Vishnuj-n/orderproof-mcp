@@ -178,8 +178,11 @@ def test_postgres_store_skip_unchanged_jsonb_and_prune() -> None:
     connection.execute.assert_not_called()
 
     store.save_raw(customer_id, state, previous={"cap": 300})
-    assert connection.execute.call_count == 1
-    sql, params = connection.execute.call_args[0]
+    assert connection.execute.call_count == 2
+    lock_sql, lock_params = connection.execute.call_args_list[0][0]
+    assert "for update" in lock_sql
+    assert lock_params == (customer_id,)
+    sql, params = connection.execute.call_args_list[1][0]
     assert "insert into twiggy_private.chat_sessions" in sql
     assert params[0] == customer_id
     assert isinstance(params[1], Jsonb)
@@ -319,3 +322,58 @@ def test_multi_session_upgrade_create_select_delete() -> None:
 
     empty_env = unwrap_session_envelope(None)
     assert empty_env == {"version": 2, "active_session_id": None, "sessions": []}
+
+
+def test_save_raw_merges_concurrent_session_updates() -> None:
+    store = ChatSessionStore(database=None)
+    customer_id = uuid4()
+
+    base = {
+        "version": 2,
+        "active_session_id": "s1",
+        "sessions": [
+            {"id": "s1", "title": "First", "updated_at": "2026-01-01T00:00:00+00:00", "messages": []},
+            {"id": "s2", "title": "Second", "updated_at": "2026-01-01T00:00:00+00:00", "messages": []},
+        ],
+    }
+    store.save_raw(customer_id, base)
+
+    # Worker A updates s1 while Worker B adds s3 and updates s2.
+    worker_a = {
+        "version": 2,
+        "active_session_id": "s1",
+        "sessions": [
+            {
+                "id": "s1",
+                "title": "First",
+                "updated_at": "2026-01-01T00:01:00+00:00",
+                "messages": [{"role": "customer", "text": "hello from A"}],
+            },
+            {"id": "s2", "title": "Second", "updated_at": "2026-01-01T00:00:00+00:00", "messages": []},
+        ],
+    }
+    worker_b = {
+        "version": 2,
+        "active_session_id": "s3",
+        "sessions": [
+            {"id": "s1", "title": "First", "updated_at": "2026-01-01T00:00:00+00:00", "messages": []},
+            {
+                "id": "s2",
+                "title": "Second",
+                "updated_at": "2026-01-01T00:02:00+00:00",
+                "messages": [{"role": "customer", "text": "hello from B"}],
+            },
+            {"id": "s3", "title": "Third", "updated_at": "2026-01-01T00:02:00+00:00", "messages": []},
+        ],
+    }
+
+    store.save_raw(customer_id, worker_a, previous=base)
+    store.save_raw(customer_id, worker_b, previous=base)
+
+    merged = store.load_raw(customer_id)
+    assert merged is not None
+    by_id = {entry["id"]: entry for entry in merged["sessions"]}
+    assert set(by_id) == {"s1", "s2", "s3"}
+    assert by_id["s1"]["messages"] == [{"role": "customer", "text": "hello from A"}]
+    assert by_id["s2"]["messages"] == [{"role": "customer", "text": "hello from B"}]
+    assert merged["active_session_id"] == "s3"

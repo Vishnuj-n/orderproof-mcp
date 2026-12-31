@@ -241,9 +241,21 @@ class ChatSessionStore:
         if previous is not None and state == previous:
             return
         if self._database is None:
-            self._memory[customer_id] = deepcopy(state)
+            current = self._memory.get(customer_id)
+            if previous is not None and current is not None and current != previous:
+                self._memory[customer_id] = _merge_session_envelope(current, previous, state)
+            else:
+                self._memory[customer_id] = deepcopy(state)
             return
         with self._database.transaction() as connection:
+            payload = state
+            if previous is not None:
+                row = connection.execute(
+                    "select state from twiggy_private.chat_sessions where customer_id = %s for update",
+                    (customer_id,),
+                ).fetchone()
+                if row is not None and isinstance(row[0], dict) and row[0] != previous:
+                    payload = _merge_session_envelope(row[0], previous, state)
             connection.execute(
                 """
                 insert into twiggy_private.chat_sessions (customer_id, state, updated_at)
@@ -251,7 +263,7 @@ class ChatSessionStore:
                 on conflict (customer_id)
                 do update set state = excluded.state, updated_at = excluded.updated_at
                 """,
-                (customer_id, Jsonb(state)),
+                (customer_id, Jsonb(payload)),
             )
 
     def delete(self, customer_id: UUID) -> None:
@@ -274,6 +286,52 @@ class ChatSessionStore:
                 (cutoff,),
             )
             return max(cursor.rowcount, 0)
+
+
+def _merge_session_envelope(
+    current: dict[str, Any],
+    previous: dict[str, Any],
+    desired: dict[str, Any],
+) -> dict[str, Any]:
+    if not (
+        is_session_envelope(current)
+        and is_session_envelope(previous)
+        and is_session_envelope(desired)
+    ):
+        return deepcopy(desired)
+    current_by_id = {
+        s["id"]: s for s in current["sessions"] if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+    previous_by_id = {
+        s["id"]: s for s in previous["sessions"] if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+    desired_by_id = {
+        s["id"]: s for s in desired["sessions"] if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+
+    merged_sessions: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for sid, d_session in desired_by_id.items():
+        seen.add(sid)
+        p_session = previous_by_id.get(sid)
+        c_session = current_by_id.get(sid)
+        if c_session is not None and p_session is not None and d_session == p_session:
+            merged_sessions.append(deepcopy(c_session))
+        else:
+            merged_sessions.append(deepcopy(d_session))
+    for sid, c_session in current_by_id.items():
+        if sid not in seen and sid not in previous_by_id:
+            merged_sessions.append(deepcopy(c_session))
+
+    active_id = desired.get("active_session_id")
+    if active_id is None and active_id == previous.get("active_session_id"):
+        active_id = current.get("active_session_id")
+
+    return {
+        "version": 2,
+        "active_session_id": active_id,
+        "sessions": merged_sessions[-MAX_SAVED_SESSIONS:],
+    }
 
 
 def find_session(envelope: dict[str, Any], session_id: str | None) -> dict[str, Any] | None:

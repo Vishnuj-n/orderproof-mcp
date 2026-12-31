@@ -42,6 +42,7 @@ DELIVERY_STAGES: tuple[tuple[int, OrderStatus], ...] = (
 )
 
 CONFIRMATION_LIFETIME = timedelta(minutes=5)
+CONFIRMATION_RETENTION = timedelta(hours=1)
 HIGH_VALUE_THRESHOLD = 2000
 BUDGET_EXCEEDED_MESSAGE = (
     "Reduce the total or explicitly approve a higher budget for this order."
@@ -393,15 +394,17 @@ class Commerce:
             checkout = self._current_checkout(customer, state)
             summary = self._order_summary(customer, state.cart, checkout)
             self._check_budget(customer, checkout.settings, summary.total)
+            now = self._clock()
             preview = OrderPreview(
                 confirmation_id=token_urlsafe(32),
-                expires_at=self._clock() + CONFIRMATION_LIFETIME,
+                expires_at=now + CONFIRMATION_LIFETIME,
                 summary=summary,
                 requires_additional_approval=summary.is_high_value,
             )
             state.confirmations[preview.confirmation_id] = Confirmation(
                 preview, customer.profile, checkout.revision, is_second_approval=False
             )
+            self._prune_confirmations(state, now)
             return preview
 
     def place_order(self, customer: EvaluationCustomer, confirmation_id: str) -> Placement:
@@ -425,6 +428,7 @@ class Commerce:
             if stale_refusal is not None:
                 # Commit the stale state inside _state, then raise outside so both adapters match.
                 confirmation.state = "stale"
+                self._prune_confirmations(state, now)
             else:
                 self._check_budget(customer, checkout.settings, approved.total)
 
@@ -438,6 +442,7 @@ class Commerce:
                         challenge, customer.profile, checkout.revision, is_second_approval=True
                     )
                     confirmation.state = "used"
+                    self._prune_confirmations(state, now)
                     return Placement(result=challenge)
 
                 order = PlacedOrder(order_id=uuid4(), placed_at=now, summary=approved)
@@ -453,6 +458,7 @@ class Commerce:
                     )
                 state.checkout = checkout
                 confirmation.state = "used"
+                self._prune_confirmations(state, now)
                 return Placement(result=order)
         raise stale_refusal
 
@@ -482,6 +488,17 @@ class Commerce:
             cancelled = current.model_copy(update={"status": "CANCELLED"})
             state.orders[order_id] = replace(delivery, order=cancelled)
             return cancelled
+
+    @staticmethod
+    def _prune_confirmations(state: CustomerCommerce, now: datetime) -> None:
+        cutoff = now - CONFIRMATION_RETENTION
+        expired = [
+            confirmation_id
+            for confirmation_id, confirmation in state.confirmations.items()
+            if confirmation.challenge.expires_at <= cutoff
+        ]
+        for confirmation_id in expired:
+            del state.confirmations[confirmation_id]
 
     @staticmethod
     def _owned_delivery(state: CustomerCommerce, order_id: UUID) -> Delivery:

@@ -47,9 +47,9 @@ from twiggy_genie.catalog import (
 from twiggy_genie.chat import (
     ChatController,
     ChatHistory,
-    ChatSessionList,
     ChatObserver,
     ChatRequest,
+    ChatSessionList,
     ChatTurn,
     ChatTurnDetails,
     GuardrailTrace,
@@ -256,7 +256,7 @@ def create_app(
         async def verify_token(self, token: str) -> AccessToken | None:
             try:
                 identity = await resolve_token(token)
-            except (DatabaseUnavailable, InvalidSession, SupabaseUnavailable):
+            except InvalidSession:
                 return None
             if identity is None:
                 return None
@@ -446,21 +446,23 @@ def create_app(
         database = Database(database_url) if database_url else None
         customers = EvaluationCustomers(database)
         commerce = Commerce(menus, clock=checkout_clock, delivery_clock=delivery_clock, database=database)
-        async def save_order_limit(customer: EvaluationCustomer, limit: int) -> CheckoutSettings:
-            edit = CheckoutSettingsEdit(order_limit=limit)
+        async def save_checkout_settings(
+            customer: EvaluationCustomer, edit: CheckoutSettingsEdit
+        ) -> CheckoutSettings:
             if accounts is None:
                 return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
             async with accounts.customer_lock(customer.id):
                 return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
 
+        async def save_order_limit(customer: EvaluationCustomer, limit: int) -> CheckoutSettings:
+            return await save_checkout_settings(customer, CheckoutSettingsEdit(order_limit=limit))
+
         async def save_order_exclusions(
             customer: EvaluationCustomer, excluded: set[str]
         ) -> CheckoutSettings:
-            edit = CheckoutSettingsEdit(excluded_allergens=tuple(sorted(excluded)))
-            if accounts is None:
-                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
-            async with accounts.customer_lock(customer.id):
-                return await run_in_threadpool(commerce.update_checkout_settings, customer, edit)
+            return await save_checkout_settings(
+                customer, CheckoutSettingsEdit(excluded_allergens=tuple(sorted(excluded)))
+            )
 
         limit_env = environ.get("TWIGGY_CHAT_MODEL_REQUEST_LIMIT", "").strip()
         chat_controller = chat or ChatController(

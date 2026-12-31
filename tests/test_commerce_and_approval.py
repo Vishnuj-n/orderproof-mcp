@@ -84,11 +84,15 @@ def test_signed_in_chat_stream_and_mcp_share_the_pune_cart(monkeypatch):
                         assert response.headers["Content-Type"].startswith("application/x-ndjson")
                         lines = [line async for line in response.aiter_lines()]
                     for line in lines:
-                        assert "confirmation_id" not in line
+                        assert "confirmation_id" not in line.replace(
+                            '"confirmation_id":"[REDACTED]"', ""
+                        )
                         assert WEB_TOKEN not in line
                         assert "Baker Street" not in line
                     events = [json.loads(line) for line in lines]
-                    assert events[0] == {"type": "tool", "tool": {"name": "view_cart", "outcome": "ok"}}
+                    assert events[0]["type"] == "tool"
+                    assert events[0]["tool"]["name"] == "view_cart"
+                    assert events[0]["tool"]["outcome"] == "ok"
                     assert events[-1]["type"] == "reply"
                     chunks = [event["text"] for event in events if event["type"] == "reply_delta"]
                     assert "".join(chunks) == events[-1]["turn"]["reply"]
@@ -152,7 +156,9 @@ def test_only_exact_approval_of_current_review_can_place_concurrently():
                 async def chat(message, review=None):
                     body = {"message": message, "review_id": review["review_id"] if review else None}
                     response = (await http.post("/api/chat", json=body)).raise_for_status()
-                    assert "confirmation_id" not in response.text
+                    assert "confirmation_id" not in response.text.replace(
+                        '"confirmation_id":"[REDACTED]"', ""
+                    )
                     return response.json()
 
                 first = (await chat("Add Fruit Custard Special D0562"))["review"]

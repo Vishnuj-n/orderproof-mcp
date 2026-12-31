@@ -217,6 +217,7 @@ async def add_from_search(
         addition.model_dump(exclude_none=True),
         constraints,
         search,
+        observer=observer,
     )
     if not allowed:
         return True
@@ -248,6 +249,204 @@ async def resolve_dish_ids(
     return {}
 
 
+async def _prepare_cart_edit(
+    call: Callable[..., Awaitable[dict[str, Any]]],
+    turn: Any,
+    state: Any,
+    args: CartEdit,
+    constraints: TurnConstraints,
+    observer: Any = None,
+) -> bool:
+    """Validate and prepare a ``CartEdit``; return True to call ``apply_edit``."""
+    if not turn.cart.items:
+        turn.reply = EMPTY_CART_QUESTION
+        return False
+    line = next((item for item in turn.cart.items if item.dish_id == args.dish_id), None)
+    if args.replacement_dish_id is not None:
+        if line is None:
+            turn.reply = "Which cart item would you like to replace?"
+            return False
+        menu = await call(
+            "get_menu",
+            {"restaurant_id": turn.cart.restaurant_id},
+            observer=observer,
+        )
+        selected = next(
+            (Dish.model_validate(dish) for dish in menu.get("dishes", [])
+             if dish["id"] == args.replacement_dish_id),
+            None,
+        )
+        if selected is None or selected.id == line.dish_id:
+            turn.reply = "Which different dish from this restaurant should replace it?"
+            return False
+        quantity = constraints.quantity if constraints.quantity is not None else line.quantity
+        if not over_cap(
+            turn, constraints, selected.price * quantity - line.unit_price * line.quantity
+        ):
+            offer_swap(turn, state, line, selected, quantity)
+        return False
+    if line is None:
+        turn.reply = "Which cart item and quantity would you like to change?"
+        return False
+    quantity = constraints.quantity if constraints.quantity is not None else args.quantity
+    if quantity <= 0:
+        turn.reply = "What quantity would you like for that cart item?"
+        return False
+    args.quantity = quantity
+    return not over_cap(turn, constraints, line.unit_price * (args.quantity - line.quantity))
+
+
+def _offer_variant_choices(
+    turn: Any,
+    state: Any,
+    restaurant_name: str,
+    selected_label: str,
+    variants: list[Dish],
+    quantity: int,
+    budget: int,
+    constraints: TurnConstraints,
+) -> None:
+    choices_lines = []
+    eligible = {}
+    eligible_options = []
+    same_price = len({dish.price for dish in variants}) < len(variants)
+    for idx, dish in enumerate(variants, start=1):
+        total = dish.price * quantity
+        if quantity == 1:
+            cost = f"₹{dish.price}"
+        else:
+            cost = f"₹{dish.price} each, ₹{total} for {quantity}"
+        if same_price:
+            cost += f", {dish.prep_minutes} min prep, rating {dish.rating}"
+        limit = constraints.cap if constraints.cap is not None else budget
+        if turn.cart.subtotal + total > limit:
+            cost += f", above the ₹{limit} budget"
+        else:
+            eligible[dish.id] = dish.restaurant_id
+            eligible_options.append(
+                {
+                    "number": idx,
+                    "dish_id": dish.id,
+                    "restaurant_id": dish.restaurant_id,
+                    "dish_name": _catalog_label(dish.name, "menu item"),
+                    "restaurant_name": restaurant_name,
+                    "price": dish.price,
+                    "eta_minutes": None,
+                    "prep_minutes": dish.prep_minutes,
+                    "rating": dish.rating,
+                }
+            )
+        choices_lines.append(f"{idx}. {selected_label} — {cost}")
+    choices = "\n".join(choices_lines)
+    state.choice = (constraints, eligible)
+    state.choice_prices = {
+        dish.id: dish.price for dish in variants if dish.id in eligible
+    }
+    state.choice_options = eligible_options
+    turn.reply = f"Which {selected_label} option do you want?\n{choices}"
+
+
+async def _prepare_addition(
+    call: Callable[..., Awaitable[dict[str, Any]]],
+    turn: Any,
+    state: Any,
+    message: str,
+    args: ChatAddition,
+    budget: int,
+    constraints: TurnConstraints,
+    search: SearchResults | None,
+    resolved_dishes: dict[str, str] | None = None,
+    observer: Any = None,
+    pending_choice_ids: set[str] | None = None,
+) -> bool:
+    """Validate and prepare a ``ChatAddition``; return True to call ``apply_edit``."""
+    identifiers = extract_dish_ids(message)
+    restaurant_ids = extract_restaurant_ids(message)
+    if not restaurant_ids and resolved_dishes and args.dish_id in resolved_dishes:
+        args.restaurant_id = resolved_dishes[args.dish_id]
+    if (identifiers and identifiers != {args.dish_id}) or (
+        restaurant_ids and restaurant_ids != {args.restaurant_id}
+    ):
+        turn.error = "requested_dish_mismatch"
+        turn.reply = "Which dish should I add?"
+        return False
+    if constraints.quantity is not None:
+        if constraints.quantity <= 0:
+            turn.reply = "How many servings would you like to add?"
+            return False
+        args.quantity = constraints.quantity
+    menu = await call(
+        "get_menu",
+        {
+            "restaurant_id": args.restaurant_id,
+        },
+        observer=observer,
+    )
+    if "code" in menu:
+        turn.error = menu["code"]
+        turn.reply = "Which restaurant should I use?"
+        return False
+    menu_obj = Menu.model_validate(menu)
+    dishes = menu_obj.dishes
+    selected = next((dish for dish in dishes if dish.id == args.dish_id), None)
+    if selected is None:
+        turn.error = "unknown_dish"
+        turn.reply = "Which dish from the menu should I add?"
+        return False
+    selected_label = _catalog_label(selected.name, selected.id)
+    if not identifiers and selected_label == selected.id:
+        if search is not None:
+            offer_search_choices(turn, state, constraints, search)
+        else:
+            turn.reply = "Which dish would you like me to add?"
+        return False
+    variants = sorted(
+        (dish for dish in dishes if dish.name.casefold() == selected.name.casefold()),
+        key=lambda dish: dish.price,
+    )
+    priced = [
+        dish for dish in variants
+        if mentions_dish_price(message, dish.price)
+    ]
+    if (
+        not identifiers
+        and not (pending_choice_ids and selected.id in pending_choice_ids)
+        and len(variants) > 1
+        and priced != [selected]
+    ):
+        restaurant_name = _catalog_label(menu_obj.restaurant.name, "restaurant")
+        _offer_variant_choices(
+            turn,
+            state,
+            restaurant_name,
+            selected_label,
+            variants,
+            args.quantity,
+            budget,
+            constraints,
+        )
+        return False
+    if over_cap(turn, constraints, selected.price * args.quantity):
+        return False
+    if constraints.eta is not None:
+        eligible = await call(
+            "search_restaurants",
+            {"query": selected.id, "max_eta_minutes": constraints.eta},
+            observer=observer,
+        )
+        if not any(
+            dish["id"] == selected.id
+            for match in eligible.get("restaurants", [])
+            for dish in match["dishes"]
+        ):
+            turn.reply = (
+                f"I couldn’t verify {selected_label} within {constraints.eta} minutes. "
+                "Would you like to choose another dish?"
+            )
+            return False
+    return True
+
+
 async def perform_edit(
     call: Callable[..., Awaitable[dict[str, Any]]],
     turn: Any,
@@ -264,157 +463,22 @@ async def perform_edit(
     pending_choice_ids: set[str] | None = None,
 ) -> None:
     if isinstance(args, CartEdit):
-        if not turn.cart.items:
-            turn.reply = EMPTY_CART_QUESTION
+        if not await _prepare_cart_edit(call, turn, state, args, constraints, observer=observer):
             return
-        line = next((item for item in turn.cart.items if item.dish_id == args.dish_id), None)
-        if args.replacement_dish_id is not None:
-            if line is None:
-                turn.reply = "Which cart item would you like to replace?"
-                return
-            menu = await call(
-                "get_menu",
-                {"restaurant_id": turn.cart.restaurant_id},
-                observer=observer,
-            )
-            selected = next(
-                (Dish.model_validate(dish) for dish in menu.get("dishes", [])
-                 if dish["id"] == args.replacement_dish_id),
-                None,
-            )
-            if selected is None or selected.id == line.dish_id:
-                turn.reply = "Which different dish from this restaurant should replace it?"
-                return
-            quantity = constraints.quantity if constraints.quantity is not None else line.quantity
-            if not over_cap(
-                turn, constraints, selected.price * quantity - line.unit_price * line.quantity
-            ):
-                offer_swap(turn, state, line, selected, quantity)
-            return
-        if line is None:
-            turn.reply = "Which cart item and quantity would you like to change?"
-            return
-        quantity = constraints.quantity if constraints.quantity is not None else args.quantity
-        if quantity <= 0:
-            turn.reply = "What quantity would you like for that cart item?"
-            return
-        args.quantity = quantity
-        if over_cap(turn, constraints, line.unit_price * (args.quantity - line.quantity)):
-            return
-    if isinstance(args, ChatAddition):
-        identifiers = extract_dish_ids(message)
-        restaurant_ids = extract_restaurant_ids(message)
-        if not restaurant_ids and resolved_dishes and args.dish_id in resolved_dishes:
-            args.restaurant_id = resolved_dishes[args.dish_id]
-        if (identifiers and identifiers != {args.dish_id}) or (
-            restaurant_ids and restaurant_ids != {args.restaurant_id}
-        ):
-            turn.error = "requested_dish_mismatch"
-            turn.reply = "Which dish should I add?"
-            return
-        if constraints.quantity is not None:
-            if constraints.quantity <= 0:
-                turn.reply = "How many servings would you like to add?"
-                return
-            args.quantity = constraints.quantity
-        menu = await call(
-            "get_menu",
-            {
-                "restaurant_id": args.restaurant_id,
-            },
-            observer=observer,
-        )
-        if "code" not in menu:
-            menu_obj = Menu.model_validate(menu)
-            dishes = menu_obj.dishes
-            selected = next((dish for dish in dishes if dish.id == args.dish_id), None)
-            if selected is None:
-                turn.error = "unknown_dish"
-                turn.reply = "Which dish from the menu should I add?"
-                return
-            selected_label = _catalog_label(selected.name, selected.id)
-            if not identifiers and selected_label == selected.id:
-                if search is not None:
-                    offer_search_choices(turn, state, constraints, search)
-                else:
-                    turn.reply = "Which dish would you like me to add?"
-                return
-            variants = sorted(
-                (dish for dish in dishes if dish.name.casefold() == selected.name.casefold()),
-                key=lambda dish: dish.price,
-            )
-            priced = [
-                dish for dish in variants
-                if mentions_dish_price(message, dish.price)
-            ]
-            if (
-                not identifiers
-                and not (pending_choice_ids and selected.id in pending_choice_ids)
-                and len(variants) > 1
-                and priced != [selected]
-            ):
-                restaurant_name = _catalog_label(menu_obj.restaurant.name, "restaurant")
-                choices_lines = []
-                eligible = {}
-                eligible_options = []
-                same_price = len({dish.price for dish in variants}) < len(variants)
-                for idx, dish in enumerate(variants, start=1):
-                    total = dish.price * args.quantity
-                    if args.quantity == 1:
-                        cost = f"₹{dish.price}"
-                    else:
-                        cost = f"₹{dish.price} each, ₹{total} for {args.quantity}"
-                    if same_price:
-                        cost += f", {dish.prep_minutes} min prep, rating {dish.rating}"
-                    limit = constraints.cap if constraints.cap is not None else budget
-                    if turn.cart.subtotal + total > limit:
-                        cost += f", above the ₹{limit} budget"
-                    else:
-                        eligible[dish.id] = dish.restaurant_id
-                        eligible_options.append(
-                            {
-                                "number": idx,
-                                "dish_id": dish.id,
-                                "restaurant_id": dish.restaurant_id,
-                                "dish_name": _catalog_label(dish.name, "menu item"),
-                                "restaurant_name": restaurant_name,
-                                "price": dish.price,
-                                "eta_minutes": None,
-                                "prep_minutes": dish.prep_minutes,
-                                "rating": dish.rating,
-                            }
-                        )
-                    choices_lines.append(f"{idx}. {selected_label} — {cost}")
-                choices = "\n".join(choices_lines)
-                state.choice = (constraints, eligible)
-                state.choice_prices = {
-                    dish.id: dish.price for dish in variants if dish.id in eligible
-                }
-                state.choice_options = eligible_options
-                turn.reply = f"Which {selected_label} option do you want?\n{choices}"
-                return
-            if over_cap(turn, constraints, selected.price * args.quantity):
-                return
-            if constraints.eta is not None:
-                eligible = await call(
-                    "search_restaurants",
-                    {"query": selected.id, "max_eta_minutes": constraints.eta},
-                    observer=observer,
-                )
-                if not any(
-                    dish["id"] == selected.id
-                    for match in eligible.get("restaurants", [])
-                    for dish in match["dishes"]
-                ):
-                    turn.reply = (
-                        f"I couldn’t verify {selected_label} within {constraints.eta} minutes. "
-                        "Would you like to choose another dish?"
-                    )
-                    return
-        else:
-            turn.error = menu["code"]
-            turn.reply = "Which restaurant should I use?"
-            return
+    elif isinstance(args, ChatAddition) and not await _prepare_addition(
+        call,
+        turn,
+        state,
+        message,
+        args,
+        budget,
+        constraints,
+        search,
+        resolved_dishes=resolved_dishes,
+        observer=observer,
+        pending_choice_ids=pending_choice_ids,
+    ):
+        return
     await apply_edit(call, turn, state, tool, args, observer=observer)
 
 
