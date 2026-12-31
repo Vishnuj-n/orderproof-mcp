@@ -248,17 +248,19 @@ def test_swap_requires_specific_consent_and_failed_swap_leaves_original_cart():
                 added = await chat("Add Fruit Custard Special D0562 for two")
                 declined = await chat("Swap the custard for peanut chikki")
                 assert declined["cart"] == added["cart"] and declined["review"] is None
-                assert "D0558" in declined["reply"]
-                refused = await chat("D0558")
+                assert "D0558" not in declined["reply"]
+                assert "Peanut Chikki" in declined["reply"]
+                assert declined["reply"].endswith("Say yes to confirm.")
+                refused = await chat("yes")
                 assert refused["error"] == "allergen_conflict"
                 assert refused["cart"] == added["cart"]
 
                 swap = await chat("Swap the custard for Gulab Jamun")
                 assert swap["cart"] == added["cart"] and swap["review"] is None
-                assert "D0569" in swap["reply"]
-                expired_approval = await chat("yes", added["review"]["review_id"])
-                assert expired_approval["cart"] == added["cart"] and expired_approval["order"] is None
-                revised = await chat("D0569")
+                assert "D0569" not in swap["reply"]
+                assert "Gulab Jamun" in swap["reply"]
+                assert swap["reply"].endswith("Say yes to confirm.")
+                revised = await chat("yes", added["review"]["review_id"])
                 [item] = revised["cart"]["items"]
                 assert item["dish_id"] == "D0569" and item["quantity"] == 2
                 assert revised["cart"]["revision"] == added["cart"]["revision"] + 1
@@ -289,17 +291,17 @@ def test_milder_swap_is_proposed_then_applied_through_mcp():
                     )
                     proposed = response.raise_for_status().json()
                     assert proposed["cart"] == original_cart and proposed["review"] is None
-                    choice = re.search(r"Reply with (D\d{4})", proposed["reply"])
-                    assert choice is not None, proposed
-                    replacement_id = choice[1]
+                    assert re.search(r"\bD\d{4}\b", proposed["reply"]) is None, proposed
+                    assert proposed["reply"].endswith("Say yes to confirm."), proposed
 
                     menu = await mcp.call_tool("get_menu", {"restaurant_id": original_cart["restaurant_id"]})
                     dishes = {dish["id"]: dish for dish in menu.structured_content["dishes"]}
-                    assert dishes[replacement_id]["spice_level"] < dishes["D0259"]["spice_level"]
 
-                    response = await http.post("/api/chat", json={"message": replacement_id})
+                    response = await http.post("/api/chat", json={"message": "yes"})
                     revised = response.raise_for_status().json()
-                    assert revised["cart"]["items"][0]["dish_id"] == replacement_id
+                    replacement_id = revised["cart"]["items"][0]["dish_id"]
+                    assert replacement_id != "D0259"
+                    assert dishes[replacement_id]["spice_level"] < dishes["D0259"]["spice_level"]
                     assert revised["review"] is not None and revised["order"] is None
                     assert (await http.get("/api/orders")).raise_for_status().json() == []
 

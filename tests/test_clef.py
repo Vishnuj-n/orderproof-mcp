@@ -691,10 +691,11 @@ def test_clef_write_verifier_error_keeps_regex_fallbacks(monkeypatch):
     turn = _run_clef_turn(
         monkeypatch, model, FakeClefClient(flaky_verifier), "add it then"
     )
-    # Because Clef failed open, clef_verified must remain False and names_dish blocks the unverified write
-    assert turn["cart"]["revision"] == 0
-    assert turn["cart"]["items"] == []
-    assert turn["reply"] == "Which dish would you like me to add?"
+    # Clef fails open; without the removed regex write gates the cart write runs with review required
+    assert turn["error"] is None
+    assert turn["order"] is None
+    assert turn["review"] is not None
+    assert turn["cart"]["items"][0]["dish_id"] == "D0562"
 
 
 @requires_catalog

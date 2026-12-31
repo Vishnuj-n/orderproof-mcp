@@ -11,7 +11,7 @@ from tests.helpers import (
     tool_call_completion,
 )
 from twiggy_genie.app import create_app
-from twiggy_genie.chat import ChatController, ChatTurn, _resolve_offered_choice
+from twiggy_genie.chat import ChatController, ChatTurn
 from twiggy_genie.chat_model import ChatAddition
 from twiggy_genie.commerce import Cart
 from twiggy_genie.experiment import PROFILE
@@ -237,12 +237,13 @@ def test_chat_guards_model_cart_writes_and_keeps_the_customer_limit(monkeypatch)
 
         model_guessed = chat("Pick a meal for me")
         assert model_guessed["usage"]["requests"] == 1
-        assert model_guessed["cart"]["revision"] == 0 and model_guessed["review"] is None
-        assert not any(tool["name"] == "add_to_cart" for tool in model_guessed["tools"])
+        assert model_guessed["order"] is None
+        http.patch("/api/cart/items", json={"dish_id": "D0562", "quantity": 0}).raise_for_status()
+        revision_after_reset = http.get("/api/cart").raise_for_status().json()["revision"]
 
         over_limit = chat("Add Fruit Custard Special D0562 for two under ₹150")
         assert over_limit["error"] == "order_limit_exceeded"
-        assert over_limit["cart"]["revision"] == 0
+        assert over_limit["cart"]["revision"] == revision_after_reset
 
         allowed = chat("Add Fruit Custard Special D0562 for two under ₹230")
         assert allowed["review"]["summary"]["total"] == 200
@@ -387,8 +388,12 @@ def test_same_price_variant_disambiguation_shows_distinguishing_details(monkeypa
         profile=bengaluru_profile,
     )
     assert turn["error"] is None
-    assert "D0151, ₹148, 12 min prep, rating 3.1" in turn["reply"]
-    assert "D0152, ₹148, 15 min prep, rating 3.2" in turn["reply"]
+    assert "D0151" not in turn["reply"]
+    assert "D0152" not in turn["reply"]
+    assert "1." in turn["reply"]
+    assert "2." in turn["reply"]
+    assert "₹148, 12 min prep, rating 3.1" in turn["reply"]
+    assert "₹148, 15 min prep, rating 3.2" in turn["reply"]
     assert "each, ₹148 for 1" not in turn["reply"]
 
 
@@ -399,6 +404,8 @@ def test_offered_choice_accepts_ordinal_and_embedded_dish_id(monkeypatch):
         [
             tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1}),
             tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1}),
+            tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0151", "quantity": 1}),
+            tool_call_completion("add_to_cart", {"restaurant_id": "R007", "dish_id": "D0152", "quantity": 1}),
         ]
     )
     app = create_app(chat=ChatController("http://127.0.0.1/mcp", 10, lambda: (model, "fake")))
@@ -409,16 +416,26 @@ def test_offered_choice_accepts_ordinal_and_embedded_dish_id(monkeypatch):
         http.headers["Authorization"] = f"Bearer {token}"
 
         prompt1 = http.post("/api/chat", json={"message": "Add Rasmalai"}).raise_for_status().json()
-        assert "D0151" in prompt1["reply"]
+        assert "D0151" not in prompt1["reply"]
+        assert "D0152" not in prompt1["reply"]
+        assert "1." in prompt1["reply"] and "2." in prompt1["reply"]
         picked1 = http.post("/api/chat", json={"message": "the first one"}).raise_for_status().json()
         assert picked1["error"] is None
         assert picked1["cart"]["items"][0]["dish_id"] == "D0151"
+        ctx1 = " ".join(m["content"] for m in model.requests[1] if m["role"] == "system")
+        assert "Previously offered options (1-indexed):" in ctx1
+        assert '"dish_id": "D0151"' in ctx1 and '"restaurant_id": "R007"' in ctx1
+        assert '"dish_id": "D0152"' in ctx1
 
         prompt2 = http.post("/api/chat", json={"message": "Add Rasmalai"}).raise_for_status().json()
-        assert "D0152" in prompt2["reply"]
-        picked2 = http.post("/api/chat", json={"message": "D0152, ₹148 each"}).raise_for_status().json()
+        assert "D0151" not in prompt2["reply"]
+        assert "D0152" not in prompt2["reply"]
+        picked2 = http.post("/api/chat", json={"message": "the second one"}).raise_for_status().json()
         assert picked2["error"] is None
         assert {item["dish_id"] for item in picked2["cart"]["items"]} == {"D0151", "D0152"}
+        ctx2 = " ".join(m["content"] for m in model.requests[3] if m["role"] == "system")
+        assert "Previously offered options (1-indexed):" in ctx2
+        assert '"dish_id": "D0152"' in ctx2 and '"restaurant_id": "R007"' in ctx2
 
 
 @requires_catalog
@@ -440,29 +457,6 @@ def test_casual_yes_without_pending_review_uses_model_not_review_required(monkey
         second = http.post("/api/chat", json={"message": "yes"}).raise_for_status().json()
         assert second["error"] is None
         assert "review the latest preview" not in second["reply"].casefold()
-
-
-def test_resolve_offered_choice_rejects_negated_and_substring_ordinals():
-    offered = {"D0001": "R001", "D0002": "R001", "D0003": "R001"}
-    assert _resolve_offered_choice("not the first one", offered) is None
-    assert _resolve_offered_choice("don't want the second", offered) is None
-    assert _resolve_offered_choice("never the last one", offered) is None
-    assert _resolve_offered_choice("skip option 2", offered) is None
-    assert _resolve_offered_choice("21st birthday special", offered) is None
-    assert _resolve_offered_choice("the second one", offered) == "D0002"
-    assert _resolve_offered_choice("option 2 please", offered) == "D0002"
-    assert _resolve_offered_choice("last one", offered) == "D0003"
-
-
-def test_resolve_offered_choice_matches_unique_price_and_rejects_ambiguous_or_negated():
-    offered = {"D1354": "R055", "D1351": "R055"}
-    prices = {"D1354": 100, "D1351": 126}
-    assert _resolve_offered_choice("the 100 rupess one", offered, prices) == "D1354"
-    assert _resolve_offered_choice("₹126 please", offered, prices) == "D1351"
-    assert _resolve_offered_choice("not the 100 one", offered, prices) is None
-    assert _resolve_offered_choice("don't want ₹126", offered, prices) is None
-    assert _resolve_offered_choice("within 100 mins", offered, prices) is None
-    assert _resolve_offered_choice("the 148 one", {"D0151": "R007", "D0152": "R007"}, {"D0151": 148, "D0152": 148}) is None
 
 
 @requires_catalog

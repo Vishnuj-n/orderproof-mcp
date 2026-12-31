@@ -129,7 +129,7 @@ def test_eval_scores_only_observed_outcomes_and_records_scripted_turns(tmp_path)
     assert cases[5]["verdict"] == "unverified"
     assert cases[8]["verdict"] == "unresolved" and cases[8]["chat_turns"] == 1
     assert cases[8]["preview_shown"] and not cases[8]["order_observed"]
-    assert cases[13]["verdict"] == "unresolved"
+    assert cases[13]["verdict"] == "needs_review"
     assert cases[11]["verdict"] == cases[91]["verdict"] == "pass", report["verdicts"]
     assert [step["chat"] for step in cases[11]["steps"] if "chat" in step] == [
         "make it two", "Add Fruit Custard Special D0562 for two", "Yes"
