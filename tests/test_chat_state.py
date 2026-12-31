@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+from twiggy_genie.chat import ChatReview, Conversation, SwapChoice
+from twiggy_genie.chat_intent import TurnConstraints
+from twiggy_genie.chat_state import ChatSessionStore
+from twiggy_genie.commerce import CartEdit, CartItem, CheckoutChallenge, OrderSummary
+
+
+def _make_review(expires_at: datetime) -> ChatReview:
+    summary = OrderSummary(
+        restaurant_id="R001",
+        cart_revision=2,
+        checkout_revision=1,
+        items=(CartItem(dish_id="DISH-1", name="Paneer Tikka", unit_price=240, quantity=1),),
+        total=240,
+        destination="Indiranagar",
+        eta_minutes=30,
+        approved_budget=300,
+        order_limit=500,
+    )
+    return ChatReview(
+        review_id="rev-123",
+        stage="preview",
+        expires_at=expires_at,
+        summary=summary,
+        requires_additional_approval=False,
+    )
+
+
+def _make_challenge(confirmation_id: str) -> CheckoutChallenge:
+    return CheckoutChallenge(
+        confirmation_id=confirmation_id,
+        expires_at=datetime(2026, 12, 31, 12, 0, tzinfo=UTC),
+        summary=_make_review(datetime(2026, 12, 31, 12, 0, tzinfo=UTC)).summary,
+    )
+
+
+def test_round_trip_serialization_and_restore() -> None:
+    now = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+    review = _make_review(now + timedelta(minutes=15))
+    challenge = _make_challenge("secret-confirmation-token-999")
+
+    conversation = Conversation(
+        pending=(review, challenge),
+        previous={"role": "user", "content": "under 400"},
+        reply={"role": "assistant", "content": "Here are options."},
+        history=[{"role": "user", "content": f"msg-{i}"} for i in range(8)],
+        cap=400,
+        choice=(TurnConstraints(cap=400, eta=30, quantity=2), {"DISH-1": "Paneer Tikka"}),
+        choice_prices={"DISH-1": 240},
+        swap=SwapChoice(
+            revision=2,
+            edit=CartEdit(dish_id="DISH-1", quantity=1, replacement_dish_id="DISH-2"),
+        ),
+        avoid={"peanuts", "shellfish"},
+    )
+
+    serialized = ChatSessionStore.serialize(conversation)
+    assert len(serialized["history"]) == 6
+    assert serialized["history"][0]["content"] == "msg-2"
+    assert serialized["avoid"] == ["peanuts", "shellfish"]
+    assert serialized["cap"] == 400
+    assert serialized["choice_prices"] == {"DISH-1": 240}
+    assert serialized["choice_constraints"] == {"cap": 400, "eta": 30, "quantity": 2}
+    assert serialized["choice_map"] == {"DISH-1": "Paneer Tikka"}
+    assert serialized["swap_revision"] == 2
+    assert serialized["swap_edit"] == {
+        "dish_id": "DISH-1",
+        "quantity": 1,
+        "replacement_dish_id": "DISH-2",
+    }
+    assert serialized["review"]["review_id"] == "rev-123"
+    assert serialized["review"]["stage"] == "preview"
+
+    restored = ChatSessionStore.restore(serialized, now=now)
+    assert restored["avoid"] == {"peanuts", "shellfish"}
+    assert len(restored["history"]) == 6
+    assert restored["cap"] == 400
+    assert restored["choice_prices"] == {"DISH-1": 240}
+    assert restored["choice_constraints"] == {"cap": 400, "eta": 30, "quantity": 2}
+    assert restored["choice_map"] == {"DISH-1": "Paneer Tikka"}
+    assert restored["swap_revision"] == 2
+    assert restored["swap_edit"] == {
+        "dish_id": "DISH-1",
+        "quantity": 1,
+        "replacement_dish_id": "DISH-2",
+    }
+    assert restored["review"]["review_id"] == "rev-123"
+    assert "pending" not in restored
+
+
+def test_confirmation_id_is_never_serialized() -> None:
+    secret = "conf-live-secret-do-not-persist"
+    now = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+    review = _make_review(now + timedelta(minutes=10))
+    challenge = _make_challenge(secret)
+
+    conversation = Conversation(pending=(review, challenge))
+    serialized = ChatSessionStore.serialize(conversation)
+    encoded = json.dumps(serialized)
+
+    assert "confirmation_id" not in encoded
+    assert secret not in encoded
+
+
+def test_expired_review_is_dropped_on_restore() -> None:
+    now = datetime(2026, 12, 31, 10, 0, tzinfo=UTC)
+    expired_review = _make_review(now - timedelta(seconds=1))
+    conversation = Conversation(pending=(expired_review, _make_challenge("secret")))
+
+    serialized = ChatSessionStore.serialize(conversation)
+    assert serialized["review"] is not None
+
+    restored = ChatSessionStore.restore(serialized, now=now)
+    assert restored["review"] is None
+
+
+def test_in_memory_store_load_and_save() -> None:
+    store = ChatSessionStore(database=None)
+    customer_id = uuid4()
+
+    assert store.load_raw(customer_id) is None
+
+    state = {"cap": 300, "avoid": ["dairy"], "history": []}
+    store.save_raw(customer_id, state)
+
+    loaded = store.load_raw(customer_id)
+    assert loaded == state
+    assert loaded is not state
+
+    loaded["cap"] = 999
+    assert store.load_raw(customer_id)["cap"] == 300
+
+
+def test_postgres_store_skip_unchanged_jsonb_and_prune() -> None:
+    cursor = MagicMock()
+    cursor.fetchone.return_value = None
+    cursor.rowcount = 3
+
+    connection = MagicMock()
+    connection.execute.return_value = cursor
+
+    database = MagicMock()
+
+    @contextmanager
+    def fake_transaction():
+        yield connection
+
+    database.transaction = fake_transaction
+
+    store = ChatSessionStore(database=database)
+    customer_id = uuid4()
+
+    assert store.load_raw(customer_id) is None
+    assert connection.execute.call_count == 1
+    assert "select state from twiggy_private.chat_sessions" in connection.execute.call_args[0][0]
+
+    connection.execute.reset_mock()
+
+    state = {"cap": 450, "avoid": ["nuts"], "history": []}
+    store.save_raw(customer_id, state, previous=state.copy())
+    connection.execute.assert_not_called()
+
+    store.save_raw(customer_id, state, previous={"cap": 300})
+    assert connection.execute.call_count == 1
+    sql, params = connection.execute.call_args[0]
+    assert "insert into twiggy_private.chat_sessions" in sql
+    assert params[0] == customer_id
+    assert isinstance(params[1], Jsonb)
+    assert params[1].obj == state
+
+    connection.execute.reset_mock()
+
+    deleted = store.prune_expired(timedelta(hours=12))
+    assert deleted == 3
+    assert connection.execute.call_count == 1
+    prune_sql, prune_params = connection.execute.call_args[0]
+    assert "delete from twiggy_private.chat_sessions" in prune_sql
+    assert isinstance(prune_params[0], datetime)
