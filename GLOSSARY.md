@@ -47,3 +47,11 @@ _Do not call it_: Over-budget order
 **Order**:
 A delivery request that Twiggy has placed for a customer.
 _Do not call it_: Cart
+
+**Chat session** (UI: an item in **Chat history**):
+One complete, switchable conversation thread with Genie (from the customer's first message through all follow-up turns), just like a conversation in ChatGPT, Claude, or Gemini. Starting a new **Chat session** (`+`) saves the previous one instead of erasing it.
+_Do not call it_: Single prompt, Auth session
+
+**Chat history**:
+The list of a customer's saved **Chat sessions**, ordered most recent first. Clicking an item loads that full conversation thread; it never lists individual messages as separate entries.
+_Do not call it_: Prompt list, Order history

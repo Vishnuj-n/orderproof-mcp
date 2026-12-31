@@ -47,10 +47,12 @@ from twiggy_genie.catalog import (
 from twiggy_genie.chat import (
     ChatController,
     ChatHistory,
+    ChatSessionList,
     ChatObserver,
     ChatRequest,
     ChatTurn,
     ChatTurnDetails,
+    GuardrailTrace,
     ToolTrace,
 )
 from twiggy_genie.commerce import (
@@ -180,6 +182,11 @@ class ChatReplyEvent(BaseModel):
     turn: ChatTurnDetails
 
 
+class ChatGuardrailEvent(BaseModel):
+    type: Literal["guardrail"] = "guardrail"
+    guardrail: GuardrailTrace
+
+
 class ChatErrorEvent(BaseModel):
     type: Literal["error"] = "error"
     code: Literal["chat_unavailable"] = "chat_unavailable"
@@ -189,11 +196,14 @@ class ChatErrorEvent(BaseModel):
 async def chat_events(
     controller: ChatController, customer: EvaluationCustomer, token: str, body: ChatRequest
 ) -> AsyncIterator[str]:
-    events: asyncio.Queue[ChatToolEvent | ChatReplyDelta | ChatReplyEvent | ChatErrorEvent | None]
+    events: asyncio.Queue[
+        ChatToolEvent | ChatGuardrailEvent | ChatReplyDelta | ChatReplyEvent | ChatErrorEvent | None
+    ]
     events = asyncio.Queue()
     observer = ChatObserver(
         on_tool=lambda tool: events.put_nowait(ChatToolEvent(tool=tool)),
         on_reply=lambda text: events.put_nowait(ChatReplyDelta(text=text)),
+        on_guardrail=lambda guardrail: events.put_nowait(ChatGuardrailEvent(guardrail=guardrail)),
     )
 
     async def run() -> None:
@@ -515,10 +525,65 @@ def create_app(
     async def chat_history(
         response: Response,
         identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+        session_id: str | None = None,
     ) -> ChatHistory:
         response.headers["Cache-Control"] = "no-store"
         _, customer = identity
-        return await chat_controller.history(customer.id)
+        return await chat_controller.history(customer.id, session_id=session_id)
+
+    @app.get("/api/chat/sessions")
+    async def list_chat_sessions(
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatSessionList:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        return await chat_controller.list_sessions(customer.id)
+
+    @app.post("/api/chat/sessions")
+    async def create_chat_session(
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatHistory:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        return await chat_controller.new_session(customer.id)
+
+    @app.post("/api/chat/sessions/{session_id}/select")
+    async def select_chat_session(
+        session_id: str,
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatHistory:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        try:
+            return await chat_controller.select_session(customer.id, session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Chat session not found.") from exc
+
+    @app.delete("/api/chat/sessions/{session_id}")
+    async def delete_chat_session(
+        session_id: str,
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatHistory:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        try:
+            return await chat_controller.delete_session(customer.id, session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Chat session not found.") from exc
+
+    @app.delete("/api/chat/history")
+    async def clear_chat_history(
+        response: Response,
+        identity: Annotated[tuple[str, EvaluationCustomer], Depends(chat_identity)],
+    ) -> ChatHistory:
+        response.headers["Cache-Control"] = "no-store"
+        _, customer = identity
+        await chat_controller.reset(customer.id)
+        return ChatHistory(messages=[])
 
     @app.post("/api/chat")
     async def chat_turn(

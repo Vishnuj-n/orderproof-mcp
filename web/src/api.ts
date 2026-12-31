@@ -33,10 +33,31 @@ export type Review = {
   }
 }
 export type Order = { order_id: string; status: string; summary: Review['summary'] }
-export type Trace = { name: string; outcome: string }
-export type Turn = { reply: string; review: Review | null; order: Order | null; cart: Cart; error: string | null }
-type ChatEvent = { type: 'tool'; tool: Trace } | { type: 'reply'; turn: Turn } |
-  { type: 'reply_delta'; text: string } | { type: 'error'; code: 'chat_unavailable'; message: string }
+export type Trace = {
+  name: string
+  outcome: string
+  latency_ms?: number | null
+  args?: Record<string, unknown> | null
+}
+export type GuardrailTrace = {
+  stage: 'input_gate' | 'write_verifier' | 'reply_verifier'
+  status: 'allow' | 'clarify' | 'refuse' | 'skipped' | 'unavailable'
+  reason?: string | null
+  latency_ms?: number | null
+}
+export type Turn = {
+  reply: string
+  review: Review | null
+  order: Order | null
+  cart: Cart
+  error: string | null
+  tools?: Trace[]
+  guardrails?: GuardrailTrace[]
+  langfuse_recorded?: boolean
+}
+type ChatEvent = { type: 'tool'; tool: Trace } | { type: 'guardrail'; guardrail: GuardrailTrace } |
+  { type: 'reply'; turn: Turn } | { type: 'reply_delta'; text: string } |
+  { type: 'error'; code: 'chat_unavailable'; message: string }
 
 export async function api(client: SupabaseClient, path: string, options: RequestInit = {}) {
   const { data, error } = await client.auth.getSession()
@@ -56,6 +77,7 @@ export async function api(client: SupabaseClient, path: string, options: Request
 export async function chatStream(
   client: SupabaseClient, message: string, reviewId: string | null, signal: AbortSignal,
   onTool: (trace: Trace) => void, onReply: (text: string) => void,
+  onGuardrail: (guardrail: GuardrailTrace) => void,
 ): Promise<Turn> {
   const response = await api(client, '/api/chat/stream', {
     method: 'POST', signal, body: JSON.stringify({ message, review_id: reviewId }),
@@ -73,6 +95,7 @@ export async function chatStream(
       for (const line of lines) {
         const event: ChatEvent = JSON.parse(line)
         if (event.type === 'tool') onTool(event.tool)
+        if (event.type === 'guardrail') onGuardrail(event.guardrail)
         if (event.type === 'reply_delta') onReply(event.text)
         if (event.type === 'error') throw new Error(event.message)
         if (event.type === 'reply') return event.turn

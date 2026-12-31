@@ -11,7 +11,11 @@ from psycopg.types.json import Jsonb
 
 from twiggy_genie.chat import ChatController, ChatReview, Conversation, SwapChoice
 from twiggy_genie.chat_intent import TurnConstraints
-from twiggy_genie.chat_state import ChatSessionStore
+from twiggy_genie.chat_state import (
+    ChatSessionStore,
+    record_session_turn,
+    unwrap_session_envelope,
+)
 from twiggy_genie.commerce import CartEdit, CartItem, CheckoutChallenge, OrderSummary
 
 
@@ -140,6 +144,9 @@ def test_in_memory_store_load_and_save() -> None:
     loaded["cap"] = 999
     assert store.load_raw(customer_id)["cap"] == 300
 
+    store.delete(customer_id)
+    assert store.load_raw(customer_id) is None
+
 
 def test_postgres_store_skip_unchanged_jsonb_and_prune() -> None:
     cursor = MagicMock()
@@ -240,3 +247,75 @@ def test_chat_controller_history_maps_roles_in_memory_and_from_db() -> None:
         ("customer", "Add gulab jamun"),
         ("genie", "Added to your cart."),
     ]
+
+    asyncio.run(controller.reset(customer_id))
+    assert asyncio.run(controller.history(customer_id)).messages == []
+
+    connection.execute.reset_mock()
+    db_controller._conversations[customer_id] = Conversation(
+        history=[{"role": "user", "content": "Add gulab jamun"}]
+    )
+    asyncio.run(db_controller.reset(customer_id))
+    assert customer_id not in db_controller._conversations
+    assert connection.execute.call_count == 1
+    delete_sql, delete_params = connection.execute.call_args[0]
+    assert "delete from twiggy_private.chat_sessions where customer_id = %s" in delete_sql
+    assert delete_params == (customer_id,)
+
+
+def test_multi_session_upgrade_create_select_delete() -> None:
+    customer_id = uuid4()
+    controller = ChatController(mcp_url="http://localhost:8000/mcp", model_factory=MagicMock())
+
+    legacy_v1 = {
+        "history": [
+            {"role": "user", "content": "buy fruit custard from desi cafe"},
+            {"role": "assistant", "content": "Which variant would you like?"},
+        ],
+        "avoid": ["dairy"],
+        "choice_prices": {},
+        "choice_options": [],
+    }
+    controller._sessions.save_raw(customer_id, legacy_v1)
+
+    upgraded = asyncio.run(controller.history(customer_id))
+    assert upgraded.session_id == "legacy"
+    assert len(upgraded.sessions) == 1
+    assert upgraded.sessions[0].title == "buy fruit custard from desi cafe"
+    assert upgraded.sessions[0].message_count == 2
+    assert [(m.role, m.text) for m in upgraded.messages] == [
+        ("customer", "buy fruit custard from desi cafe"),
+        ("genie", "Which variant would you like?"),
+    ]
+
+    started = asyncio.run(controller.new_session(customer_id))
+    assert started.messages == []
+    assert started.session_id != "legacy"
+    assert len(started.sessions) == 1
+
+    raw, envelope = asyncio.run(controller._load_envelope(customer_id))
+    record_session_turn(
+        envelope,
+        started.session_id,
+        "Order masala dosa",
+        "Added Masala Dosa.",
+        ChatSessionStore.serialize(Conversation(cap=250)),
+    )
+    asyncio.run(controller._save_envelope(customer_id, envelope, previous=raw))
+
+    listed = asyncio.run(controller.list_sessions(customer_id))
+    assert len(listed.sessions) == 2
+    assert listed.active_session_id == started.session_id
+
+    switched = asyncio.run(controller.select_session(customer_id, "legacy"))
+    assert switched.session_id == "legacy"
+    assert switched.messages[0].text == "buy fruit custard from desi cafe"
+    assert controller._conversations[customer_id].avoid == {"dairy"}
+
+    after_delete = asyncio.run(controller.delete_session(customer_id, "legacy"))
+    assert len(after_delete.sessions) == 1
+    assert after_delete.session_id == started.session_id
+    assert after_delete.messages[0].text == "Order masala dosa"
+
+    empty_env = unwrap_session_envelope(None)
+    assert empty_env == {"version": 2, "active_session_id": None, "sessions": []}

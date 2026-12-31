@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
@@ -11,9 +11,77 @@ from pydantic import BaseModel, Field
 from twiggy_genie.database import Database
 
 MAX_HISTORY_ENTRIES = 6
+MAX_SAVED_SESSIONS = 30
+MAX_SESSION_MESSAGES = 100
+MAX_SESSION_TITLE_LEN = 48
 _REVIEW_METADATA_FIELDS = frozenset(
     {"review_id", "stage", "expires_at", "summary", "requires_additional_approval"}
 )
+
+
+def summarize_session_title(messages: list[dict[str, Any]]) -> str:
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") in {"customer", "user"}:
+            raw = message.get("text") if "text" in message else message.get("content")
+            if isinstance(raw, str):
+                compact = " ".join(raw.split())
+                if compact:
+                    if len(compact) > MAX_SESSION_TITLE_LEN:
+                        return compact[: MAX_SESSION_TITLE_LEN - 1].rstrip() + "…"
+                    return compact
+    return "New chat"
+
+
+def messages_from_llm_history(history: list[Any]) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        content = entry.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if role == "user":
+            messages.append({"role": "customer", "text": content})
+        elif role == "assistant":
+            messages.append({"role": "genie", "text": content})
+    return messages
+
+
+def is_session_envelope(data: dict[str, Any] | None) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("version") == 2
+        and isinstance(data.get("sessions"), list)
+    )
+
+
+def unwrap_session_envelope(raw_state: dict[str, Any] | None) -> dict[str, Any]:
+    if raw_state is None:
+        return {"version": 2, "active_session_id": None, "sessions": []}
+    if is_session_envelope(raw_state):
+        return deepcopy(raw_state)
+    # Upgrade legacy single-session v1 state in place without losing history.
+    raw_history = raw_state.get("history") if isinstance(raw_state, dict) else None
+    messages = messages_from_llm_history(raw_history if isinstance(raw_history, list) else [])
+    if not messages:
+        return {"version": 2, "active_session_id": None, "sessions": []}
+    legacy_id = "legacy"
+    return {
+        "version": 2,
+        "active_session_id": legacy_id,
+        "sessions": [
+            {
+                "id": legacy_id,
+                "title": summarize_session_title(messages),
+                "updated_at": datetime.now(UTC).isoformat(),
+                "messages": messages,
+                "state": deepcopy(raw_state),
+            }
+        ],
+    }
 
 
 class PersistedConversation(BaseModel):
@@ -186,6 +254,16 @@ class ChatSessionStore:
                 (customer_id, Jsonb(state)),
             )
 
+    def delete(self, customer_id: UUID) -> None:
+        if self._database is None:
+            self._memory.pop(customer_id, None)
+            return
+        with self._database.transaction() as connection:
+            connection.execute(
+                "delete from twiggy_private.chat_sessions where customer_id = %s",
+                (customer_id,),
+            )
+
     def prune_expired(self, max_age: timedelta = timedelta(hours=24)) -> int:
         if self._database is None:
             return 0
@@ -196,3 +274,128 @@ class ChatSessionStore:
                 (cutoff,),
             )
             return max(cursor.rowcount, 0)
+
+
+def find_session(envelope: dict[str, Any], session_id: str | None) -> dict[str, Any] | None:
+    if not session_id:
+        return None
+    for item in envelope.get("sessions", []):
+        if isinstance(item, dict) and item.get("id") == session_id:
+            return item
+    return None
+
+
+def summarize_sessions(envelope: dict[str, Any]) -> list[dict[str, Any]]:
+    active_id = envelope.get("active_session_id")
+    items: list[dict[str, Any]] = []
+    for entry in envelope.get("sessions", []):
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("id")
+        if not isinstance(sid, str) or not sid:
+            continue
+        raw_messages = entry.get("messages")
+        messages = raw_messages if isinstance(raw_messages, list) else []
+        title = entry.get("title")
+        if not isinstance(title, str) or not title.strip():
+            title = summarize_session_title(messages)
+        updated_at = entry.get("updated_at")
+        if not isinstance(updated_at, str) or not updated_at:
+            updated_at = datetime.now(UTC).isoformat()
+        items.append(
+            {
+                "id": sid,
+                "title": title,
+                "updated_at": updated_at,
+                "message_count": len(messages),
+                "active": sid == active_id,
+            }
+        )
+    items.sort(key=lambda s: s["updated_at"], reverse=True)
+    return items
+
+
+def session_messages(envelope: dict[str, Any], session_id: str | None = None) -> tuple[str | None, list[dict[str, str]]]:
+    target_id = session_id or envelope.get("active_session_id")
+    target = find_session(envelope, target_id)
+    messages: list[dict[str, str]] = []
+    if target is not None and isinstance(target.get("messages"), list):
+        for entry in target["messages"]:
+            if not isinstance(entry, dict):
+                continue
+            role = entry.get("role")
+            text = entry.get("text")
+            if role in {"customer", "genie"} and isinstance(text, str) and text.strip():
+                messages.append({"role": role, "text": text})
+    return (target.get("id") if target is not None else target_id), messages
+
+
+def start_new_session(envelope: dict[str, Any]) -> str:
+    current = find_session(envelope, envelope.get("active_session_id"))
+    if current is not None and not current.get("messages"):
+        return str(current["id"])
+    session_id = uuid4().hex
+    envelope["active_session_id"] = session_id
+    return session_id
+
+
+def activate_session(envelope: dict[str, Any], session_id: str) -> dict[str, Any]:
+    target = find_session(envelope, session_id)
+    if target is None:
+        raise KeyError(session_id)
+    envelope["active_session_id"] = session_id
+    return target
+
+
+def remove_session(envelope: dict[str, Any], session_id: str) -> dict[str, Any] | None:
+    sessions = [
+        item
+        for item in envelope.get("sessions", [])
+        if isinstance(item, dict) and item.get("id") != session_id
+    ]
+    if len(sessions) == len(envelope.get("sessions", [])):
+        raise KeyError(session_id)
+    envelope["sessions"] = sessions
+    if envelope.get("active_session_id") != session_id:
+        return find_session(envelope, envelope.get("active_session_id"))
+    if not sessions:
+        envelope["active_session_id"] = None
+        return None
+    sessions.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    envelope["active_session_id"] = sessions[0].get("id")
+    return sessions[0]
+
+
+def record_session_turn(
+    envelope: dict[str, Any],
+    active_id: str,
+    user_message: str,
+    assistant_reply: str | None,
+    serialized_state: dict[str, Any],
+) -> None:
+    existing = find_session(envelope, active_id)
+    messages: list[dict[str, str]] = (
+        deepcopy(existing["messages"])
+        if existing is not None and isinstance(existing.get("messages"), list)
+        else []
+    )
+    messages.append({"role": "customer", "text": user_message})
+    if assistant_reply and assistant_reply.strip():
+        messages.append({"role": "genie", "text": assistant_reply})
+    messages = messages[-MAX_SESSION_MESSAGES:]
+    updated_entry = {
+        "id": active_id,
+        "title": summarize_session_title(messages),
+        "updated_at": datetime.now(UTC).isoformat(),
+        "messages": messages,
+        "state": serialized_state,
+    }
+    remaining = [
+        item
+        for item in envelope.get("sessions", [])
+        if isinstance(item, dict) and item.get("id") != active_id
+    ]
+    remaining.append(updated_entry)
+    remaining.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    envelope["sessions"] = remaining[:MAX_SAVED_SESSIONS]
+    envelope["active_session_id"] = active_id
