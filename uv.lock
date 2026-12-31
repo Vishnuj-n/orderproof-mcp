@@ -784,6 +784,9 @@ wheels = [
 binary = [
     { name = "psycopg-binary", marker = "implementation_name != 'pypy'" },
 ]
+pool = [
+    { name = "psycopg-pool" },
+]
 
 [[package]]
 name = "psycopg-binary"
@@ -823,6 +826,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ed/83/8b95b09d08fc62bbed4bb13b257d875811e5e1835facdb6b8e1e1c7bdfe3/psycopg_binary-3.3.11-cp314-cp314-musllinux_1_2_riscv64.whl", hash = "sha256:55c1b7bcdc2e7f095cf7d50ba43675497adcb7e75a53de655de813e628a6de33", size = 3322546, upload-time = "2026-12-23T12:50:20.785Z" },
     { url = "https://files.pythonhosted.org/packages/06/bd/5e77ace83b792e0a02b59df5236cce520333dd4a1615296a70455bc64abc/psycopg_binary-3.3.11-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:7026329b46e44d10f5a011a00f3464f6a785e1187332ebb8409c8efefa3d48c0", size = 3636497, upload-time = "2026-12-23T12:50:22.482Z" },
     { url = "https://files.pythonhosted.org/packages/43/10/0c2505cbc5b1d5f5ba2f8586d79439e302f9fb2814f4256334ab348d6f6d/psycopg_binary-3.3.11-cp314-cp314-win_amd64.whl", hash = "sha256:25386ac74165bc8908ddf749f864eca6467015f46be7b8fc554bae69c462c420", size = 2985513, upload-time = "2026-12-23T12:50:24.397Z" },
+]
+
+[[package]]
+name = "psycopg-pool"
+version = "3.3.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/f4/bc762708d6dafd1038b15bd4c933cfa4ed9074af3fae9c79991db4858856/psycopg_pool-3.3.4.tar.gz", hash = "sha256:ef1db57fb80c10f7a9bd378fc076a528daf16c1bc6175ca2dedf938ccf05b01f", size = 33892, upload-time = "2026-12-08T10:27:08.997Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f5/e4/1f7849571176e45c606c1ee06d9a47963a21ec32bf6e1d9e1bbddcb2fc29/psycopg_pool-3.3.4-py3-none-any.whl", hash = "sha256:be97c68ac0bf7c9eb95cd9640a5844e0eff3c5151df8805894d8873f30a8cecd", size = 42507, upload-time = "2026-12-08T10:27:04.944Z" },
 ]
 
 [[package]]
@@ -1200,7 +1215,7 @@ dependencies = [
     { name = "langfuse" },
     { name = "mcp" },
     { name = "openai" },
-    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "uvicorn" },
@@ -1221,7 +1236,7 @@ requires-dist = [
     { name = "langfuse", specifier = ">=5.3.0" },
     { name = "mcp", specifier = ">=2.4,<3" },
     { name = "openai", specifier = ">=2,<3" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
+    { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2,<4" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "python-dotenv", specifier = ">=1,<2" },
     { name = "uvicorn", specifier = ">=0.34,<1" },

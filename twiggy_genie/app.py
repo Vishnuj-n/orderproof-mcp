@@ -76,6 +76,7 @@ from twiggy_genie.evaluation import (
     EvaluationProfile,
     EvaluationToken,
 )
+from twiggy_genie.llm import create_fallback_model_client
 from twiggy_genie.tracing import flush_tracing
 
 DEFAULT_CATALOG_DIR = Path(__file__).resolve().parents[1] / "data" / "twiggy_genie_v1"
@@ -456,6 +457,8 @@ def create_app(
             int(limit_env) if limit_env else None,
             on_order_limit=save_order_limit,
             on_order_exclusions=save_order_exclusions,
+            fallback_model_factory=create_fallback_model_client,
+            database=database,
         )
         accounts = SupabaseAccounts.from_environment(supabase_transport)
         try:
@@ -465,6 +468,8 @@ def create_app(
             await chat_controller.close()
             if accounts is not None:
                 await accounts.close()
+            if database is not None:
+                await run_in_threadpool(database.close)
             flush_tracing()
 
     app = FastAPI(title="Twiggy Genie", lifespan=lifespan)
